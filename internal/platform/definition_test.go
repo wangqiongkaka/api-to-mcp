@@ -406,3 +406,25 @@ func TestUpstreamBoundaries(t *testing.T) {
 		t.Fatal("超时请求被接受")
 	}
 }
+
+func TestHTTPParameterEnum(t *testing.T) {
+	d := Definition{Name: "list_orders", Description: "按状态查询订单", URL: "https://api.example.com/orders", Method: "GET", TimeoutSeconds: 10,
+		Parameters: []Parameter{
+			{Name: "status", In: "query", Type: "string", Enum: []string{"paid", "shipped"}},
+			{Name: "size", In: "query", Type: "integer", Required: true, Enum: []string{"20", "50"}},
+		}}
+	if err := d.Validate(); err != nil {
+		t.Fatalf("合法枚举配置应通过：%v", err)
+	}
+	if _, err := d.BuildRequest(map[string]any{"status": "paid", "size": float64(50)}); err != nil {
+		t.Fatalf("枚举内的值应可调用：%v", err)
+	}
+	if _, err := d.BuildRequest(map[string]any{"status": "", "size": float64(20)}); err != nil {
+		t.Fatalf("选填枚举参数传空字符串视为未填：%v", err)
+	}
+	for _, args := range []map[string]any{{"status": "refund", "size": float64(20)}, {"size": float64(30)}} {
+		if _, err := d.BuildRequest(args); err == nil || !strings.Contains(err.Error(), "须为以下之一") {
+			t.Fatalf("枚举外的值应在本地拦截：%v %v", args, err)
+		}
+	}
+}

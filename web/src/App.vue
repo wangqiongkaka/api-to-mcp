@@ -18,6 +18,9 @@ import type {
 } from "./types";
 import {
   defaultGrafanaDataType,
+  enumApplies,
+  esAggregation,
+  queryPlaceholderText,
   definitionOf,
   emptyDefinition,
   emptyGrafanaDefinition,
@@ -101,7 +104,7 @@ const grafanaPlaceholderNames = computed(() => {
   const found: string[] = [];
   const seen = new Set<string>();
   for (const q of editor.value.grafana.queries) {
-    for (const match of q.expr.matchAll(/\{\{([A-Za-z_][A-Za-z0-9_.-]{0,127})\}\}/g)) {
+    for (const match of queryPlaceholderText(q).matchAll(/\{\{([A-Za-z_][A-Za-z0-9_.-]{0,127})\}\}/g)) {
       const name = match[1];
       if (!seen.has(name)) {
         seen.add(name);
@@ -198,6 +201,9 @@ const schema = computed(() => {
       ...(p.nonEmpty && p.type === "object" ? { minProperties: 1 } : {}),
       ...(p.type === "integer"
         ? { minimum: -9007199254740991, maximum: 9007199254740991 }
+        : {}),
+      ...(enumApplies(p) && p.enum?.length
+        ? { enum: p.enum.map((v) => (p.type === "string" ? v : Number(v))) }
         : {}),
     };
     if (p.required || p.nonEmpty) required.push(p.name);
@@ -569,6 +575,7 @@ function queryModeOptions(dsType: string): Array<{ value: string; label: string 
       return [
         { value: "", label: "原始文档（raw_data，默认）" },
         { value: "logs", label: "日志（logs）" },
+        { value: "count", label: "聚合统计（count）" },
       ];
     default:
       return [];
@@ -586,7 +593,7 @@ function extractGrafanaParameters() {
       if (/\{\{\s*\}\}/.test(q.expr)) {
         throw new Error(`查询 ${q.refId || ""} 包含空占位符 {{}}`);
       }
-      for (const match of q.expr.matchAll(/\{\{([A-Za-z_][A-Za-z0-9_.-]{0,127})\}\}/g)) {
+      for (const match of queryPlaceholderText(q).matchAll(/\{\{([A-Za-z_][A-Za-z0-9_.-]{0,127})\}\}/g)) {
         const name = match[1];
         const lower = name.toLowerCase();
         if (lower === "from" || lower === "to") continue;
@@ -666,6 +673,11 @@ async function decideApproval(item: Approval, approve: boolean) {
   } finally {
     deciding.value = false;
   }
+}
+
+function setParameterEnum(p: Parameter, raw: string) {
+  const values = raw.split(/[,，\n]/).map((v) => v.trim()).filter(Boolean);
+  p.enum = values.length ? [...new Set(values)] : undefined;
 }
 
 function addParameter() {
@@ -1653,7 +1665,7 @@ onUnmounted(() => {
                     <div class="parameter-heading">
                       <div class="group-title">
                         <h2>查询语句</h2>
-                        <HelpHint label="查询语句说明" text="支持添加多条查询（A、B、C...），每条可选不同数据源。在语句中使用 {{host_ip}} 等占位符声明变量，点击右侧按钮自动提取参数。" />
+                        <HelpHint label="查询语句说明" text="支持添加多条查询（A、B、C...），每条可选不同数据源。在语句中使用 {{host_ip}} 等占位符声明变量，点击右侧按钮自动提取参数。用 [[ ... ]] 包住可选条件，例如 [[status:={{status}}]]：片段里的参数都没填时整段删除。参数值会按数据源语法自动转义；放在引号外的客户端值只能包含字母、数字和 _ . : + -。" />
                       </div>
                       <div class="button-row">
                         <button
@@ -1742,10 +1754,31 @@ onUnmounted(() => {
                               >{{ opt.label }}</option>
                             </select>
                           </label>
+                          <label v-if="esAggregation(q)" class="grow">
+                            分组字段（逗号分隔，可写 {{ "{" + "{变量}" + "}" }}）
+                            <input
+                              v-model.trim="q.groupBy"
+                              maxlength="512"
+                              spellcheck="false"
+                              :aria-label="`查询 ${q.refId || qIndex + 1} 分组字段`"
+                              placeholder="如 upstream_addr, status"
+                            />
+                          </label>
+                          <label v-if="esAggregation(q)">
+                            每组最多条数（选填）
+                            <input
+                              v-model.number="q.groupSize"
+                              type="number"
+                              min="0"
+                              max="500"
+                              :aria-label="`查询 ${q.refId || qIndex + 1} 每组条数`"
+                              placeholder="默认 20"
+                            />
+                          </label>
                           <label
-                            v-if="['prometheus', 'loki', 'victorialogs'].includes(grafanaDatasourceFamily(q.datasourceType))"
+                            v-if="['prometheus', 'loki', 'victorialogs'].includes(grafanaDatasourceFamily(q.datasourceType)) || esAggregation(q)"
                           >
-                            步长 / Interval（选填）
+                            {{ esAggregation(q) ? "时间分桶间隔（选填）" : "步长 / Interval（选填）" }}
                             <input
                               v-model.trim="q.interval"
                               maxlength="64"
@@ -1763,7 +1796,7 @@ onUnmounted(() => {
                             />
                           </label>
                           <label
-                            v-if="['loki', 'victorialogs', 'elasticsearch'].includes(grafanaDatasourceFamily(q.datasourceType))"
+                            v-if="['loki', 'victorialogs', 'elasticsearch'].includes(grafanaDatasourceFamily(q.datasourceType)) && !esAggregation(q)"
                           >
                             最大返回条数（选填）
                             <input
@@ -1913,7 +1946,14 @@ onUnmounted(() => {
                                 >
                                   {{ label }} · {{ type }}
                                 </option>
-                              </select>
+                              </select><input
+                                v-if="enumApplies(p)"
+                                :value="(p.enum ?? []).join(', ')"
+                                class="parameter-secondary-input"
+                                :aria-label="`参数 ${index + 1} 可选值`"
+                                placeholder="可选值（逗号分隔，选填）"
+                                @input="setParameterEnum(p, ($event.target as HTMLInputElement).value)"
+                              />
                             </td>
                             <td>
                               <select
@@ -2070,7 +2110,14 @@ onUnmounted(() => {
                                 >
                                   {{ label }} · {{ type }}
                                 </option>
-                              </select>
+                              </select><input
+                                v-if="enumApplies(p)"
+                                :value="(p.enum ?? []).join(', ')"
+                                class="parameter-secondary-input"
+                                :aria-label="`参数 ${index + 1} 可选值`"
+                                placeholder="可选值（逗号分隔，选填）"
+                                @input="setParameterEnum(p, ($event.target as HTMLInputElement).value)"
+                              />
                             </td>
                             <td>
                               <select
@@ -2278,7 +2325,11 @@ onUnmounted(() => {
                         </small>
                       </th>
                       <td>
-                        <select v-if="row.type === 'boolean'" v-model="row.value" :aria-label="`调试值 ${row.name}`">
+                        <select v-if="row.parameter.enum?.length && enumApplies(row.parameter)" v-model="row.value" :aria-label="`调试值 ${row.name}`">
+                          <option value="">{{ requirementOf(row.parameter) === "选填" ? "不填写" : "请选择" }}</option>
+                          <option v-for="v in row.parameter.enum" :key="v" :value="v">{{ v }}</option>
+                        </select>
+                        <select v-else-if="row.type === 'boolean'" v-model="row.value" :aria-label="`调试值 ${row.name}`">
                           <option value="">请选择</option><option value="true">true</option><option value="false">false</option>
                         </select>
                         <textarea v-else-if="row.type === 'array' || row.type === 'object'" v-model="row.value"

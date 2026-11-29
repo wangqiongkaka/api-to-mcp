@@ -1,7 +1,8 @@
 export interface SelectionMark {
   start: number;
   end: number;
-  name: string;
+  // 参考 SLS：字段名在生成正则后由人填写，划选时可不提供
+  name?: string;
 }
 
 function escapeRegexLiteral(text: string): string {
@@ -25,27 +26,6 @@ function isValidJSONOf(text: string, prefix: "{" | "["): boolean {
   } catch {
     return false;
   }
-}
-
-export function suggestFieldName(selectedText: string, existingNames: string[]): string {
-  const text = selectedText.trim();
-  let base = "field";
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(text)) base = "ip";
-  else if (/^(TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL|PANIC)$/i.test(text)) base = "level";
-  else if (/^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/.test(text)) base = "method";
-  else if (/^[1-5]\d{2}$/.test(text)) base = "status";
-  else if (/^\d{4}[-/]\d{2}[-/]\d{2}[T\s]\d{2}:\d{2}:\d{2}/.test(text)) base = "time";
-  else if (isValidJSONOf(text, "{")) base = "payload";
-  else if (isValidJSONOf(text, "[")) base = "items";
-  else if (/^\d+(?:\.\d+)?$/.test(text)) base = "num";
-
-  const used = new Set(existingNames.map((n) => n.toLowerCase()));
-  if (!used.has(base)) return base;
-  for (let i = 2; i < 100; i++) {
-    const candidate = `${base}_${i}`;
-    if (!used.has(candidate)) return candidate;
-  }
-  return `field_${existingNames.length + 1}`;
 }
 
 function inferCapturePattern(
@@ -106,9 +86,6 @@ export function generateRegexFromSelections(
     if (m.start < 0 || m.end <= m.start || m.end > sample.length) {
       throw new Error("存在无效的划选范围，请重新划选");
     }
-    if (!m.name.trim()) {
-      throw new Error("请为每个划选片段填写字段名称");
-    }
     if (i > 0 && m.start < sorted[i - 1].end) {
       throw new Error("划选片段不能重叠，请移除重叠项后重试");
     }
@@ -139,7 +116,7 @@ export function generateRegexFromSelections(
     const nextChar = mark.end < sample.length ? sample[mark.end] : "";
     const atEnd = mark.end === sample.length;
     pattern += inferCapturePattern(selected, prevChar, nextChar, atEnd);
-    keys.push(mark.name.trim());
+    keys.push((mark.name ?? "").trim());
     cursor = mark.end;
   }
 

@@ -32,6 +32,12 @@ type LogProcessor struct {
 	Regex                  string   `json:"regex,omitempty"`
 	Keys                   []string `json:"keys,omitempty"`
 	Fields                 []string `json:"fields,omitempty"`
+	// dedupe（模板去重）专用
+	TimeKey     string   `json:"timeKey,omitempty"`
+	TopValues   int      `json:"topValues,omitempty"`
+	Samples     int      `json:"samples,omitempty"`
+	MaxPatterns int      `json:"maxPatterns,omitempty"`
+	Masks       []string `json:"masks,omitempty"`
 }
 
 var autoLogSourceKeys = []string{"_msg", "Line", "line", "content", "message", "msg", "log", "body"}
@@ -53,6 +59,16 @@ func normalizeLogProcessors(list []LogProcessor) []LogProcessor {
 		p.SourceKey = strings.TrimSpace(p.SourceKey)
 		p.TargetKey = strings.TrimSpace(p.TargetKey)
 		p.Prefix = strings.TrimSpace(p.Prefix)
+		p.TimeKey = strings.TrimSpace(p.TimeKey)
+		if len(p.Masks) > 0 {
+			masks := make([]string, 0, len(p.Masks))
+			for _, m := range p.Masks {
+				if m = strings.TrimSpace(m); m != "" {
+					masks = append(masks, m)
+				}
+			}
+			p.Masks = masks
+		}
 		if p.Type == "json" && p.ExpandConnector == "" {
 			p.ExpandConnector = "."
 		}
@@ -226,8 +242,18 @@ func validateLogProcessors(scope string, list []LogProcessor) error {
 					return fmt.Errorf("%s 第 %d 个字段过滤器存在空或过长的字段名", scope, step)
 				}
 			}
+		case "dedupe":
+			if len(p.SourceKey) > 128 || len(p.TimeKey) > 128 {
+				return fmt.Errorf("%s 第 %d 个模板去重处理器字段名过长", scope, step)
+			}
+			if p.TopValues < 0 || p.TopValues > 20 || p.Samples < 0 || p.Samples > 5 || p.MaxPatterns < 0 || p.MaxPatterns > 500 {
+				return fmt.Errorf("%s 第 %d 个模板去重处理器：变量值 Top N 须在 1–20、样例条数 1–5、最多模板数 1–500 之间", scope, step)
+			}
+			if err := validateDedupeMasks(p.Masks); err != nil {
+				return fmt.Errorf("%s 第 %d 个模板去重处理器：%v", scope, step, err)
+			}
 		default:
-			return fmt.Errorf("%s 第 %d 个数据处理器类型无效：%s（仅支持 json、regex、split_array、keep_fields、drop_fields）", scope, step, p.Type)
+			return fmt.Errorf("%s 第 %d 个数据处理器类型无效：%s（仅支持 json、regex、split_array、keep_fields、drop_fields、dedupe）", scope, step, p.Type)
 		}
 	}
 	return nil
@@ -238,6 +264,7 @@ type compiledLogProcessor struct {
 	re         *compiledRegex
 	regexNames []string
 	fieldSet   map[string]bool
+	masker     *dedupeMasker
 }
 
 func compileLogProcessors(list []LogProcessor) ([]compiledLogProcessor, error) {
@@ -265,6 +292,12 @@ func compileLogProcessors(list []LogProcessor) ([]compiledLogProcessor, error) {
 			for _, f := range p.Fields {
 				item.fieldSet[f] = true
 			}
+		case "dedupe":
+			masker, err := compileDedupeMasker(p.Masks)
+			if err != nil {
+				return nil, err
+			}
+			item.masker = masker
 		}
 		compiled = append(compiled, item)
 	}
@@ -405,6 +438,9 @@ func (c compiledLogProcessor) applySingle(row map[string]any) (map[string]any, b
 
 func (c compiledLogProcessor) applyRows(rows []map[string]any) ([]map[string]any, bool) {
 	p := c.spec
+	if p.Type == "dedupe" {
+		return c.dedupeRows(rows), len(rows) > 0
+	}
 	if p.Type != "split_array" {
 		out := make([]map[string]any, len(rows))
 		anyMatched := false
@@ -577,14 +613,14 @@ func (a *App) previewLogProcessors(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err.Error())
 		return
 	}
-	if len(compiled) == 0 {
-		fail(w, 400, "请先至少添加一个日志处理器")
-		return
+	// 不带处理器时直接返回样例本身，供前端字段表列出原始字段。
+	var first LogProcessor
+	if len(compiled) > 0 {
+		first = compiled[0].spec
 	}
-
 	sourceKey := strings.TrimSpace(input.SourceKey)
 	if sourceKey == "" {
-		sourceKey = compiled[0].spec.SourceKey
+		sourceKey = first.SourceKey
 	}
 	if sourceKey == "" {
 		sourceKey = "content"
@@ -597,12 +633,12 @@ func (a *App) previewLogProcessors(w http.ResponseWriter, r *http.Request) {
 		dec.UseNumber()
 		var obj map[string]any
 		if err := dec.Decode(&obj); err == nil && obj != nil {
-			firstKey := compiled[0].spec.SourceKey
+			firstKey := first.SourceKey
 			if firstKey != "" {
 				if _, ok := obj[firstKey]; ok {
 					initialRow = obj
 				}
-			} else if compiled[0].spec.Type == "keep_fields" || compiled[0].spec.Type == "drop_fields" {
+			} else if len(compiled) == 0 || first.Type == "keep_fields" || first.Type == "drop_fields" {
 				initialRow = obj
 			} else {
 				for _, candidate := range autoLogSourceKeys {

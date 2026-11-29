@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "side-tab",
+        "value": "*",
+        "files": [
+          "web/src/style.css"
+        ],
+        "createdAt": "2026-11-29T12:56:25.450Z",
+        "reason": "Claude 判定误报：L1262 是 .request-input 组合输入框里请求方法下拉与 URL 输入之间的 1px 分隔线（既有样式，非本次改动），不是侧边强调条"
+      }
+    ]
+  }
+}

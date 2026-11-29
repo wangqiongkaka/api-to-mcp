@@ -21,6 +21,8 @@ type Parameter struct {
 	Required    bool   `json:"required"`
 	QueryFilter bool   `json:"queryFilter,omitempty"`
 	NonEmpty    bool   `json:"nonEmpty,omitempty"`
+	// Enum 为客户端可选值列表（仅字符串、整数、数值类型），列表外的值在本地拦截。
+	Enum []string `json:"enum,omitempty"`
 
 	Fixed bool   `json:"fixed"`
 	Value string `json:"value"`
@@ -43,6 +45,18 @@ type Definition struct {
 
 func (d *Definition) normalize() {
 	d.Approval.normalize()
+	for i := range d.Parameters {
+		if len(d.Parameters[i].Enum) == 0 {
+			continue
+		}
+		values := make([]string, 0, len(d.Parameters[i].Enum))
+		for _, v := range d.Parameters[i].Enum {
+			if v = strings.TrimSpace(v); v != "" {
+				values = append(values, v)
+			}
+		}
+		d.Parameters[i].Enum = values
+	}
 	for i := range d.OutputFields {
 		d.OutputFields[i].Processors = normalizeLogProcessors(d.OutputFields[i].Processors)
 	}
@@ -66,6 +80,10 @@ func (d *Definition) normalize() {
 				}
 				q.Interval = strings.TrimSpace(q.Interval)
 				q.TimeField = strings.TrimSpace(q.TimeField)
+				q.GroupBy = strings.TrimSpace(q.GroupBy)
+				if !q.esAggregation() {
+					q.GroupBy, q.GroupSize = "", 0
+				}
 				q.LogProcessors = normalizeLogProcessors(q.LogProcessors)
 			}
 		}
@@ -148,6 +166,9 @@ func (d Definition) Validate() error {
 		}
 		if p.QueryFilter && p.Fixed {
 			return fmt.Errorf("仅客户端填写的参数可设为筛选参数：%s", p.Name)
+		}
+		if err := p.validateEnum(); err != nil {
+			return err
 		}
 		switch p.In {
 		case "query", "path", "header":
@@ -262,6 +283,62 @@ func (p Parameter) requiresValue() bool {
 	return p.Required || p.NonEmpty
 }
 
+func (p Parameter) validateEnum() error {
+	if len(p.Enum) == 0 {
+		return nil
+	}
+	if p.Fixed {
+		return fmt.Errorf("固定值参数无需配置可选值：%s", p.Name)
+	}
+	if p.Type != "string" && p.Type != "integer" && p.Type != "number" {
+		return fmt.Errorf("仅字符串、整数和数值参数可配置可选值：%s", p.Name)
+	}
+	if len(p.Enum) > 100 {
+		return fmt.Errorf("参数 %s 最多配置 100 个可选值", p.Name)
+	}
+	seen := map[string]bool{}
+	for _, v := range p.Enum {
+		if v == "" || len(v) > 256 || seen[v] {
+			return fmt.Errorf("参数 %s 的可选值为空、超过 256 字节或重复：%q", p.Name, v)
+		}
+		seen[v] = true
+		if p.Type != "string" {
+			var n any
+			if json.Unmarshal([]byte(v), &n) != nil || !validType(n, p.Type) {
+				return fmt.Errorf("参数 %s 的可选值 %q 不符合 %s 类型", p.Name, v, p.Type)
+			}
+		}
+	}
+	return nil
+}
+
+// enumAllows 判断客户端值是否在可选值内；选填参数传空字符串视为未填写。
+func (p Parameter) enumAllows(value any) bool {
+	if len(p.Enum) == 0 {
+		return true
+	}
+	if s, ok := value.(string); ok && strings.TrimSpace(s) == "" && !p.requiresValue() {
+		return true
+	}
+	for _, v := range p.Enum {
+		if p.Type == "string" {
+			if value == v {
+				return true
+			}
+			continue
+		}
+		var n any
+		if json.Unmarshal([]byte(v), &n) == nil && n == value {
+			return true
+		}
+	}
+	return false
+}
+
+func (p Parameter) enumError() error {
+	return fmt.Errorf("参数 %s 的值须为以下之一：%s", p.Name, strings.Join(p.Enum, "、"))
+}
+
 func (p Parameter) schema() map[string]any {
 	schema := map[string]any{"type": p.Type, "description": p.Description}
 	if p.Type == "integer" {
@@ -281,6 +358,17 @@ func (p Parameter) schema() map[string]any {
 		if p.NonEmpty {
 			schema["minItems"] = 1
 		}
+	}
+	if len(p.Enum) > 0 {
+		values := make([]any, 0, len(p.Enum))
+		for _, v := range p.Enum {
+			var n any = v
+			if p.Type != "string" {
+				_ = json.Unmarshal([]byte(v), &n)
+			}
+			values = append(values, n)
+		}
+		schema["enum"] = values
 	}
 	return schema
 }
@@ -412,6 +500,9 @@ func (d Definition) BuildRequest(args map[string]any) (*http.Request, error) {
 				body[p.Name] = omittedTemplateArray{}
 			}
 			continue
+		}
+		if !p.Fixed && !p.enumAllows(value) {
+			return nil, p.enumError()
 		}
 		switch p.In {
 		case "path":

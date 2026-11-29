@@ -558,13 +558,16 @@ test("管理员配置 Grafana 连接并创建多条查询工具与调试发布",
   await page.getByRole("button", { name: /添加查询/ }).click();
   await page.getByLabel("查询 2 数据源").selectOption("vmlogs-main");
   await expect(page.getByLabel("查询 B 数据类型")).toHaveValue("logs");
-  await page.getByLabel("查询 B 语句").fill('host:"{{host_ip}}" AND env:"{{env}}"');
+  await page.getByLabel("查询 B 语句").fill('host:"{{host_ip}}" [[AND env:"{{env}}"]]');
   await page.getByRole("button", { name: "从占位符生成参数" }).click();
 
   await expect(page.getByLabel("参数 1 名称")).toHaveValue("host_ip");
   await expect(page.getByLabel("参数 2 名称")).toHaveValue("env");
   await page.getByLabel("参数 2 映射方式").selectOption("true");
   await page.getByLabel("参数 2 固定值").fill("prod");
+  await page.getByLabel("参数 1 可选值").fill("10.20.30.40, 10.0.0.1");
+  await expect(page.locator(".schema-preview")).toContainText('"enum"');
+  await expect(page.locator(".schema-preview")).toContainText('"10.0.0.1"');
 
   await expect(page.locator(".schema-preview")).toContainText('"from"');
   await expect(page.locator(".schema-preview")).toContainText('"now-1h"');
@@ -575,7 +578,7 @@ test("管理员配置 Grafana 连接并创建多条查询工具与调试发布",
 
   await page.getByRole("button", { name: "保存草稿" }).click();
   await expect(page.getByRole("button", { name: "发送请求" })).toBeEnabled();
-  await page.getByLabel("调试值 host_ip").fill("10.20.30.40");
+  await page.getByLabel("调试值 host_ip").selectOption("10.20.30.40");
   await page.getByRole("button", { name: "发送请求" }).click();
   await expect(page.getByText("HTTP 200", { exact: true })).toBeVisible();
   await expect(page.locator(".call-result pre").first()).toContainText("10.20.30.40");
@@ -592,14 +595,14 @@ test("管理员配置 Grafana 连接并创建多条查询工具与调试发布",
   await page.getByRole("button", { name: "＋ 添加输出字段" }).click();
   await page.getByLabel("输出名称").fill("logs");
   await page.getByLabel("响应路径").fill("/results/B/frames/0/rows/*/_msg");
-  await page.getByText("数据处理（JSON / 正则 / 拆数组 / 字段过滤）").click();
+  await page.getByText("数据处理（JSON / 正则 / 拆数组 / 字段过滤 / 模板去重）").click();
   await page.getByRole("button", { name: "＋ 正则解析" }).click();
   await page.getByRole("button", { name: "划选样例自动生成正则" }).click();
 
   const selectBox = page.getByLabel("logs 处理器 1 划选样例");
   await expect(selectBox).toHaveValue(/10\.20\.30\.40 \[ERROR\]/);
   const sampleLine = await selectBox.inputValue();
-  const markSegment = async (segment: string, fieldName?: string) => {
+  const markSegment = async (segment: string) => {
     const start = sampleLine.indexOf(segment);
     const end = start + segment.length;
     await selectBox.evaluate(
@@ -610,17 +613,27 @@ test("管理员配置 Grafana 连接并创建多条查询工具与调试发布",
       },
       [start, end] as [number, number],
     );
-    if (fieldName) {
-      await page.getByLabel("logs 处理器 1 划选字段名").fill(fieldName);
-    }
-    await page.getByRole("button", { name: "标记为字段" }).click();
+    await page.getByRole("button", { name: "标记片段", exact: true }).click();
   };
 
+  // 参考 SLS：划选只生成正则，不自动起名；字段名在生成后逐个填写，未填完不能保存
   await markSegment("10.20.30.40");
   await markSegment("ERROR");
-  await markSegment(sampleLine.slice(sampleLine.indexOf("{")), "payload");
-  await page.getByRole("button", { name: "生成正则并验证" }).click();
+  await markSegment(sampleLine.slice(sampleLine.indexOf("{")));
+  await page.getByRole("button", { name: "生成正则", exact: true }).click();
+  await expect(page.getByLabel("logs 处理器 1 字段名 1")).toHaveValue("");
+  const formValid = () => page.locator("#tool-form").evaluate((f: HTMLFormElement) => f.checkValidity());
+  const inputValid = (label: string) => page.getByLabel(label).evaluate((el: HTMLInputElement) => el.validity.valid);
+  expect(await inputValid("logs 处理器 1 字段名 1")).toBe(false);
+  expect(await formValid()).toBe(false);
+  await page.getByLabel("logs 处理器 1 字段名 1").fill("ip");
+  await page.getByLabel("logs 处理器 1 字段名 2").fill("ip");
+  await expect(page.getByText("字段名「ip」重复").first()).toBeVisible();
+  expect(await inputValid("logs 处理器 1 字段名 2")).toBe(false);
+  await page.getByLabel("logs 处理器 1 字段名 2").fill("level");
+  await page.getByLabel("logs 处理器 1 字段名 3").fill("payload");
   await expect(page.getByLabel("logs 处理器 1 提取字段")).toHaveValue("ip, level, payload");
+  await page.getByRole("button", { name: "验证处理效果" }).click();
   await expect(page.getByLabel("logs 处理预览结果")).toContainText('"ip": "10.20.30.40"');
 
   await page.getByRole("button", { name: "＋ JSON 解析" }).click();
@@ -632,12 +645,43 @@ test("管理员配置 Grafana 连接并创建多条查询工具与调试发布",
   await page.getByRole("button", { name: "验证处理效果" }).click();
   await expect(page.getByText("#3 拆分数组 · 拆出 2 行")).toBeVisible();
 
+  // 字段表来自后端处理样例的实际输出；已在「保留字段」里的字段显示为勾选
+  await page.getByRole("button", { name: "从样例生成字段表" }).click();
+  await expect(page.getByLabel("logs 字段表")).toContainText("debug_noise");
+  await expect(page.getByLabel("保留字段 trace_id")).toBeChecked();
+  await expect(page.getByLabel("保留字段 debug_noise")).not.toBeChecked();
+
+  // 第二个输出字段：套用预设、替换确认，再只保留模板去重统计日志行
+  await page.getByRole("button", { name: "＋ 添加输出字段" }).click();
+  const patternCard = page.locator(".output-field-card").nth(1);
+  await patternCard.getByLabel("输出名称").fill("patterns");
+  await patternCard.getByLabel("响应路径").fill("/results/B/frames/0/rows");
+  await patternCard.getByText("数据处理（JSON / 正则 / 拆数组 / 字段过滤 / 模板去重）").click();
+  await patternCard.getByLabel("套用处理预设").selectOption("json");
+  await expect(patternCard.locator(".log-processor-step")).toHaveCount(3);
+  await patternCard.getByLabel("patterns 日志样例").fill("plain text, not json");
+  await patternCard.getByRole("button", { name: "从样例生成字段表" }).click();
+  await expect(patternCard.getByRole("status").filter({ hasText: "#1 JSON 解析未匹配" })).toBeVisible();
+  await patternCard.getByLabel("套用处理预设").selectOption("regex");
+  await expect(patternCard.getByRole("group", { name: "套用预设确认" })).toBeVisible();
+  await patternCard.getByRole("button", { name: "替换现有步骤" }).click();
+  await expect(patternCard.locator(".log-processor-step").first()).toContainText("正则解析");
+  await expect(patternCard.getByLabel("patterns 处理器 1 划选样例")).toBeVisible();
+  await patternCard.getByRole("button", { name: "删除 patterns 处理器 1" }).click();
+  await patternCard.getByRole("button", { name: "删除 patterns 处理器 1" }).click();
+  await expect(patternCard.locator(".log-processor-step")).toHaveCount(1);
+  await patternCard.getByLabel("patterns 处理器 1 变量值 Top N").fill("3");
+
   await page.getByRole("button", { name: "预览自定义结果" }).click();
   const customPre = page.getByLabel("自定义结果 JSON");
   await expect(customPre).toContainText('"code":"E1"');
   await expect(customPre).toContainText('"code":"E2"');
-  await expect(customPre).not.toContainText("debug_noise");
-  await expect(customPre).not.toContainText("redundant-pod-uid");
+  await expect(customPre).toContainText('"pattern":"<IP> [ERROR]');
+  const custom = JSON.parse(await customPre.innerText());
+  expect(JSON.stringify(custom.logs)).not.toContain("debug_noise");
+  expect(JSON.stringify(custom.logs)).not.toContain("redundant-pod-uid");
+  expect(custom.patterns[0]).toMatchObject({ count: 1, totalRows: 1 });
+  expect(custom.patterns[0].values[0]).toMatchObject({ name: "<IP>", top: [{ value: "10.20.30.40", count: 1 }] });
 
   await page.getByRole("button", { name: "保存草稿" }).click();
   await expect(page.getByRole("button", { name: "发布工具", exact: true })).toBeEnabled();

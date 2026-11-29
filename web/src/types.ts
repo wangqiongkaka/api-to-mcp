@@ -13,13 +13,14 @@ export interface Parameter {
   required: boolean;
   queryFilter?: boolean;
   nonEmpty?: boolean;
+  enum?: string[];
   fixed: boolean;
   value: string;
 }
 
 export type GrafanaDataType = "metrics" | "logs";
 
-export type LogProcessorType = "json" | "regex" | "split_array" | "keep_fields" | "drop_fields";
+export type LogProcessorType = "json" | "regex" | "split_array" | "keep_fields" | "drop_fields" | "dedupe";
 
 export interface LogProcessor {
   type: LogProcessorType;
@@ -33,6 +34,11 @@ export interface LogProcessor {
   regex?: string;
   keys?: string[];
   fields?: string[];
+  timeKey?: string;
+  topValues?: number;
+  samples?: number;
+  maxPatterns?: number;
+  masks?: string[];
 }
 
 export interface GrafanaQuery {
@@ -51,6 +57,17 @@ export interface GrafanaQuery {
   changePointRatio?: number;
   maxChangePoints?: number;
   logProcessors?: LogProcessor[];
+  groupBy?: string;
+  groupSize?: number;
+}
+
+// ES 聚合统计时分组字段也可以写 {{变量}}，与查询语句一起参与占位符识别。
+export function esAggregation(q: GrafanaQuery): boolean {
+  return grafanaDatasourceFamily(q.datasourceType) === "elasticsearch" && q.queryMode === "count";
+}
+
+export function queryPlaceholderText(q: GrafanaQuery): string {
+  return esAggregation(q) ? `${q.expr}\n${q.groupBy ?? ""}` : q.expr;
 }
 
 export interface GrafanaConfig {
@@ -270,6 +287,11 @@ export const podExample = (): Definition => ({
   ],
 });
 
+// 可选值只对客户端填写的字符串、整数、数值参数生效。
+export function enumApplies(p: Parameter): boolean {
+  return !p.fixed && (p.type === "string" || p.type === "integer" || p.type === "number");
+}
+
 function optionalNumber(value: unknown): number | undefined {
   if (value === "" || value === null || value === undefined) return undefined;
   const parsed = typeof value === "number" ? value : Number(value);
@@ -310,12 +332,15 @@ export function definitionOf(d: Definition): Definition {
                   maxPoints: isMetrics ? optionalNumber(q.maxPoints) : undefined,
                   changePointRatio: isMetrics ? optionalNumber(q.changePointRatio) : undefined,
                   maxChangePoints: isMetrics ? optionalNumber(q.maxChangePoints) : undefined,
+                  groupBy: esAggregation(q) ? q.groupBy?.trim() || undefined : undefined,
+                  groupSize: esAggregation(q) ? optionalNumber(q.groupSize) : undefined,
                   logProcessors:
                     !isMetrics && q.logProcessors?.length
                       ? q.logProcessors.map((p) => ({
                           ...p,
                           keys: p.keys ? [...p.keys] : undefined,
                           fields: p.fields ? [...p.fields] : undefined,
+                          masks: p.masks ? [...p.masks] : undefined,
                         }))
                       : undefined,
                 };
@@ -323,7 +348,10 @@ export function definitionOf(d: Definition): Definition {
             : [emptyGrafanaQuery("A")],
         }
       : undefined,
-    parameters: (d.parameters ?? []).map((p) => ({ ...p })),
+    parameters: (d.parameters ?? []).map((p) => ({
+      ...p,
+      enum: enumApplies(p) && p.enum?.length ? [...p.enum] : undefined,
+    })),
     outputFields: d.outputFields?.length
       ? d.outputFields.map((field) => ({
           ...field,
@@ -332,6 +360,7 @@ export function definitionOf(d: Definition): Definition {
                 ...p,
                 keys: p.keys ? [...p.keys] : undefined,
                 fields: p.fields ? [...p.fields] : undefined,
+                masks: p.masks ? [...p.masks] : undefined,
               }))
             : undefined,
         }))

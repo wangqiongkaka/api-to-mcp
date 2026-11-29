@@ -53,6 +53,36 @@ type GrafanaQuery struct {
 	ChangePointRatio *float64       `json:"changePointRatio,omitempty"`
 	MaxChangePoints  *int           `json:"maxChangePoints,omitempty"`
 	LogProcessors    []LogProcessor `json:"logProcessors,omitempty"`
+	// ES 聚合统计（queryMode = count）：按字段分组（逗号分隔，可含 {{变量}}）与每组条数，Interval 非空时再按时间分桶。
+	GroupBy   string `json:"groupBy,omitempty"`
+	GroupSize int    `json:"groupSize,omitempty"`
+}
+
+func (q GrafanaQuery) esAggregation() bool {
+	return grafanaDatasourceFamily(q.DatasourceType) == "elasticsearch" && q.QueryMode == "count"
+}
+
+var esFieldName = regexp.MustCompile(`^[A-Za-z0-9_.@-]{1,128}$`)
+
+// renderESGroupBy 把分组字段中的占位符替换为参数值；未填的字段跳过，其余必须是合法字段名。
+func renderESGroupBy(q GrafanaQuery, values map[string]grafanaRenderValue) ([]string, error) {
+	var fields []string
+	for _, part := range strings.Split(q.GroupBy, ",") {
+		name := strings.TrimSpace(grafanaVarPattern.ReplaceAllStringFunc(part, func(m string) string {
+			return values[m[2:len(m)-2]].text
+		}))
+		if name == "" {
+			continue
+		}
+		if !esFieldName.MatchString(name) {
+			return nil, fmt.Errorf("查询 %s 的分组字段无效：%s", q.RefID, name)
+		}
+		fields = append(fields, name)
+	}
+	if len(fields) == 0 && strings.TrimSpace(q.Interval) == "" {
+		return nil, fmt.Errorf("查询 %s 的聚合统计缺少分组字段或时间分桶间隔", q.RefID)
+	}
+	return fields, nil
 }
 
 func defaultGrafanaDataType(dsType string) string {
@@ -606,6 +636,9 @@ func (d Definition) validateGrafana() error {
 		if p.QueryFilter && p.Fixed {
 			return fmt.Errorf("仅客户端填写的参数可设为筛选参数：%s", p.Name)
 		}
+		if err := p.validateEnum(); err != nil {
+			return err
+		}
 		if p.In != "" && p.In != "query" {
 			return fmt.Errorf("Grafana 查询参数位置无效：%s", p.Name)
 		}
@@ -657,7 +690,26 @@ func (d Definition) validateGrafana() error {
 		if grafanaEmptyVarCheck.MatchString(q.Expr) {
 			return fmt.Errorf("查询 %s 包含空占位符 {{}}", refID)
 		}
-		for _, m := range grafanaVarPattern.FindAllStringSubmatch(q.Expr, -1) {
+		scanned := q.Expr
+		if q.esAggregation() {
+			if len(q.GroupBy) > 512 || q.GroupSize < 0 || q.GroupSize > 500 {
+				return fmt.Errorf("查询 %s 的分组字段不能超过 512 字节，每组条数须在 0–500 之间", refID)
+			}
+			if len(strings.Split(q.GroupBy, ",")) > 5 {
+				return fmt.Errorf("查询 %s 最多按 5 个字段分组", refID)
+			}
+			for _, part := range strings.Split(q.GroupBy, ",") {
+				part = strings.TrimSpace(part)
+				if part != "" && !grafanaVarPattern.MatchString(part) && !esFieldName.MatchString(part) {
+					return fmt.Errorf("查询 %s 的分组字段无效：%s", refID, part)
+				}
+			}
+			if strings.TrimSpace(q.GroupBy) == "" && q.Interval == "" {
+				return fmt.Errorf("查询 %s 的聚合统计请填写分组字段或时间分桶间隔", refID)
+			}
+			scanned += " " + q.GroupBy
+		}
+		for _, m := range grafanaVarPattern.FindAllStringSubmatch(scanned, -1) {
 			name := m[1]
 			if name == "from" || name == "to" {
 				continue
@@ -724,6 +776,12 @@ func (d Definition) grafanaInputSchema() map[string]any {
 	return schema
 }
 
+// clientTimeArg 判断 from/to 是否由客户端传入（而非使用工具配置的默认值）。
+func clientTimeArg(args map[string]any, name string) bool {
+	s, ok := args[name].(string)
+	return ok && strings.TrimSpace(s) != ""
+}
+
 func resolveGrafanaTimeArg(name string, required bool, defaultVal string, args map[string]any) (string, error) {
 	raw, exists := args[name]
 	if exists {
@@ -778,10 +836,11 @@ func (d Definition) buildGrafanaRequest(conn grafanaConnectionRecord, args map[s
 	}
 
 	filters := d.queryFilterNames()
-	values := map[string]string{
-		"from": resolvedFrom,
-		"to":   resolvedTo,
+	values := map[string]grafanaRenderValue{
+		"from": {text: resolvedFrom, trusted: !clientTimeArg(args, "from")},
+		"to":   {text: resolvedTo, trusted: !clientTimeArg(args, "to")},
 	}
+	filled := map[string]bool{"from": true, "to": true}
 	for _, p := range d.Parameters {
 		value, exists := args[p.Name]
 		if p.Fixed {
@@ -810,10 +869,16 @@ func (d Definition) buildGrafanaRequest(conn grafanaConnectionRecord, args map[s
 			if p.requiresValue() {
 				return nil, "", "", fmt.Errorf("缺少必填参数：%s", p.Name)
 			}
-			values[p.Name] = ""
+			values[p.Name] = grafanaRenderValue{trusted: true}
 			continue
 		}
-		values[p.Name] = valueText(value)
+		if !p.Fixed && !p.enumAllows(value) {
+			return nil, "", "", p.enumError()
+		}
+		text := valueText(value)
+		// 枚举值来自工具配置，与固定值一样可信。
+		values[p.Name] = grafanaRenderValue{text: text, trusted: p.Fixed || len(p.Enum) > 0}
+		filled[p.Name] = strings.TrimSpace(text) != ""
 	}
 	if len(filters) > 0 && !slices.ContainsFunc(filters, func(name string) bool {
 		return hasQueryFilterValue(args[name])
@@ -823,11 +888,17 @@ func (d Definition) buildGrafanaRequest(conn grafanaConnectionRecord, args map[s
 
 	queries := make([]map[string]any, 0, len(d.Grafana.Queries))
 	for _, q := range d.Grafana.Queries {
-		rendered := grafanaVarPattern.ReplaceAllStringFunc(q.Expr, func(match string) string {
-			name := match[2 : len(match)-2]
-			return values[name]
-		})
-		queries = append(queries, buildGrafanaQueryPayload(q, rendered))
+		rendered, err := renderGrafanaExpr(resolveOptionalSegments(q.Expr, filled), q.DatasourceType, q.RefID, values)
+		if err != nil {
+			return nil, "", "", err
+		}
+		var groupBy []string
+		if q.esAggregation() {
+			if groupBy, err = renderESGroupBy(q, values); err != nil {
+				return nil, "", "", err
+			}
+		}
+		queries = append(queries, buildGrafanaQueryPayload(q, rendered, groupBy))
 	}
 	payload, err := json.Marshal(map[string]any{
 		"from":    resolvedFrom,
@@ -869,7 +940,7 @@ func grafanaDatasourceFamily(dsType string) string {
 	}
 }
 
-func buildGrafanaQueryPayload(q GrafanaQuery, renderedExpr string) map[string]any {
+func buildGrafanaQueryPayload(q GrafanaQuery, renderedExpr string, groupBy []string) map[string]any {
 	ds := map[string]any{
 		"uid":  strings.TrimSpace(q.DatasourceUID),
 		"type": strings.TrimSpace(q.DatasourceType),
@@ -940,6 +1011,35 @@ func buildGrafanaQueryPayload(q GrafanaQuery, renderedExpr string) map[string]an
 		item["rawQuery"] = true
 		item["format"] = format
 	case "elasticsearch":
+		if q.esAggregation() {
+			item["query"] = renderedExpr
+			item["metrics"] = []map[string]any{{"id": "1", "type": "count"}}
+			size := q.GroupSize
+			if size <= 0 {
+				size = 20
+			}
+			aggs := make([]map[string]any, 0, len(groupBy)+1)
+			for _, field := range groupBy {
+				aggs = append(aggs, map[string]any{
+					"id": strconv.Itoa(len(aggs) + 2), "type": "terms", "field": field,
+					"settings": map[string]any{"size": strconv.Itoa(size), "order": "desc", "orderBy": "_count", "min_doc_count": "1"},
+				})
+			}
+			timeField := strings.TrimSpace(q.TimeField)
+			if timeField == "" {
+				timeField = "@timestamp"
+			}
+			if interval := strings.TrimSpace(q.Interval); interval != "" {
+				// 按时间分桶须放在最后一层，Grafana 才会按时序返回。
+				aggs = append(aggs, map[string]any{
+					"id": strconv.Itoa(len(aggs) + 2), "type": "date_histogram", "field": timeField,
+					"settings": map[string]any{"interval": interval, "min_doc_count": "0"},
+				})
+			}
+			item["bucketAggs"] = aggs
+			item["timeField"] = timeField
+			break
+		}
 		metricType := q.QueryMode
 		if metricType != "raw_data" && metricType != "logs" {
 			metricType = "raw_data"

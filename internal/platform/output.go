@@ -84,7 +84,7 @@ func mapOutput(fields []OutputField, data []byte) ([]byte, error) {
 					return nil, fmt.Errorf("输出字段 %q 数据处理失败：%v", field.Name, err)
 				}
 			}
-			encoded, err := json.Marshal(selected)
+			encoded, err := marshalPlainJSON(selected)
 			if err != nil {
 				return nil, fmt.Errorf("无法编码输出字段 %q", field.Name)
 			}
@@ -97,7 +97,7 @@ func mapOutput(fields []OutputField, data []byte) ([]byte, error) {
 		}
 		output[field.Name] = value
 	}
-	result, err := json.Marshal(output)
+	result, err := marshalPlainJSON(output)
 	if err != nil {
 		return nil, fmt.Errorf("无法编码自定义输出")
 	}
@@ -105,6 +105,17 @@ func mapOutput(fields []OutputField, data []byte) ([]byte, error) {
 		return nil, fmt.Errorf("自定义输出超过 2 MiB 限制")
 	}
 	return result, nil
+}
+
+// marshalPlainJSON 不把 < > & 转义成 \u003c 等形式，模板去重的 <IP>、<NUM> 占位符对大模型保持可读。
+func marshalPlainJSON(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
 func outputValue(value any, pointer string) (any, bool) {

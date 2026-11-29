@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -243,6 +244,42 @@ func TestBuildGrafanaRequestMultiDatasourceAndDefaults(t *testing.T) {
 	if err != nil || customFrom != "2026-11-28T00:00:00Z" || customTo != "2026-11-28T01:00:00Z" {
 		t.Fatalf("自定义时间未覆盖：%v from=%q to=%q", err, customFrom, customTo)
 	}
+
+	// 同一个参数值按各查询所在数据源分别转义，不能闭合引号改写查询。
+	req, _, _, err = def.buildGrafanaRequest(conn, map[string]any{"host_ip": `x' OR 1=1 --"`})
+	if err != nil {
+		t.Fatalf("引号内的特殊字符应被转义而不是拒绝：%v", err)
+	}
+	bodyBytes, _ = io.ReadAll(req.Body)
+	payload.Queries = nil
+	if err := json.Unmarshal(bodyBytes, &payload); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range map[int]string{
+		0: `up{ip="x' OR 1=1 --\""}`,
+		3: `SELECT * FROM logs WHERE ip='x'' OR 1=1 --"' AND ts>='now-30m'`,
+		4: `SELECT * FROM hosts WHERE ip='x'' OR 1=1 --"'`,
+	} {
+		got := payload.Queries[i]["expr"]
+		if got == nil {
+			got = payload.Queries[i]["rawSql"]
+		}
+		if got != want {
+			t.Fatalf("查询 %d 转义不符：%v", i, got)
+		}
+	}
+
+	// 客户端传入的 from 位于引号外：相对时间可用，带空格等字符时在本地拦截。
+	unquoted := def
+	unquoted.Grafana = &GrafanaConfig{ConnectionID: 1, DefaultFrom: "now-1h", DefaultTo: "now", Queries: []GrafanaQuery{
+		{RefID: "B", DatasourceUID: "u3", DatasourceType: "victoriametrics-logs-datasource", Expr: `host:"{{host_ip}}" AND _time:[{{from}}, {{to}}]`},
+	}}
+	if _, _, _, err := unquoted.buildGrafanaRequest(conn, map[string]any{"host_ip": "a", "from": "now-2h"}); err != nil {
+		t.Fatalf("引号外的相对时间应可用：%v", err)
+	}
+	if _, _, _, err := unquoted.buildGrafanaRequest(conn, map[string]any{"host_ip": "a", "from": "now-2h] OR error"}); err == nil || !strings.Contains(err.Error(), "引号外") {
+		t.Fatalf("引号外的非法字符应在本地拦截：%v", err)
+	}
 }
 
 func TestFormatGrafanaResponseAndOutputMapping(t *testing.T) {
@@ -339,5 +376,130 @@ func TestFormatGrafanaResponseAndOutputMapping(t *testing.T) {
 	}
 	if string(mapped) != `{"avg":0.75,"instance":"10.0.0.8:9100","type":"metrics","values":[1,0.5]}` {
 		t.Fatalf("输出映射结果不符：%s", string(mapped))
+	}
+}
+
+func TestBuildGrafanaRequestEnumAndOptionalSegments(t *testing.T) {
+	def := Definition{
+		Kind: "grafana", Name: "l7_stats", Description: "七层日志分组统计", TimeoutSeconds: 15,
+		Grafana: &GrafanaConfig{ConnectionID: 1, DefaultFrom: "now-1h", DefaultTo: "now", Queries: []GrafanaQuery{{
+			RefID: "A", DatasourceUID: "vm", DatasourceType: "victoriametrics-logs-datasource", QueryMode: "stats",
+			Expr: `host:="{{domain}}" [[status:={{status}}]] [[upstream_addr:="{{upstream}}"]] | stats by ({{group_by}}) count() as cnt | sort by (cnt) desc | limit {{limit}}`,
+		}}},
+		Parameters: []Parameter{
+			{Name: "domain", In: "query", Type: "string", Required: true, NonEmpty: true},
+			{Name: "status", In: "query", Type: "integer"},
+			{Name: "upstream", In: "query", Type: "string"},
+			{Name: "group_by", In: "query", Type: "string", Required: true, Enum: []string{"upstream_addr", "status", "request_uri"}},
+			{Name: "limit", In: "query", Type: "integer", Enum: []string{"20", "50", "100"}},
+		},
+	}
+	if err := def.Validate(); err != nil {
+		t.Fatalf("合法的枚举与可选片段配置应通过：%v", err)
+	}
+	schema := def.InputSchema()["properties"].(map[string]any)
+	if got := schema["group_by"].(map[string]any)["enum"]; !reflect.DeepEqual(got, []any{"upstream_addr", "status", "request_uri"}) {
+		t.Fatalf("输入结构应列出字符串可选值：%#v", got)
+	}
+	if got := schema["limit"].(map[string]any)["enum"]; !reflect.DeepEqual(got, []any{float64(20), float64(50), float64(100)}) {
+		t.Fatalf("输入结构应列出数值可选值：%#v", got)
+	}
+	conn := grafanaConnectionRecord{GrafanaConnection: GrafanaConnection{ID: 1, BaseURL: "https://grafana.example.com", AuthType: "bearer"}, Credentials: grafanaCredentials{Token: "t"}}
+	exprOf := func(args map[string]any) (string, error) {
+		req, _, _, err := def.buildGrafanaRequest(conn, args)
+		if err != nil {
+			return "", err
+		}
+		var payload struct {
+			Queries []map[string]any `json:"queries"`
+		}
+		body, _ := io.ReadAll(req.Body)
+		_ = json.Unmarshal(body, &payload)
+		return payload.Queries[0]["expr"].(string), nil
+	}
+	got, err := exprOf(map[string]any{"domain": "www.baidu.com", "status": float64(404), "group_by": "upstream_addr", "limit": float64(20)})
+	if err != nil || got != `host:="www.baidu.com" status:=404  | stats by (upstream_addr) count() as cnt | sort by (cnt) desc | limit 20` {
+		t.Fatalf("填写 status 时应保留该片段、删除未填的 upstream 片段：%v %q", err, got)
+	}
+	got, err = exprOf(map[string]any{"domain": "www.baidu.com", "group_by": "status", "upstream": ""})
+	if err != nil || got != `host:="www.baidu.com"   | stats by (status) count() as cnt | sort by (cnt) desc | limit ` {
+		t.Fatalf("未填写的可选片段应整段删除：%v %q", err, got)
+	}
+	if _, err := exprOf(map[string]any{"domain": "a", "group_by": "foo"}); err == nil || !strings.Contains(err.Error(), "须为以下之一") {
+		t.Fatalf("列表外的枚举值应在本地拦截：%v", err)
+	}
+	if _, err := exprOf(map[string]any{"domain": "a", "group_by": "status", "limit": float64(1000)}); err == nil || !strings.Contains(err.Error(), "须为以下之一") {
+		t.Fatalf("列表外的数值应在本地拦截：%v", err)
+	}
+
+	for _, p := range []Parameter{
+		{Name: "x", Type: "boolean", Enum: []string{"true"}},
+		{Name: "x", Type: "string", Fixed: true, Value: "a", Enum: []string{"a"}},
+		{Name: "x", Type: "integer", Enum: []string{"1.5"}},
+		{Name: "x", Type: "string", Enum: []string{"a", "a"}},
+	} {
+		if err := p.validateEnum(); err == nil {
+			t.Fatalf("应拒绝非法的可选值配置：%#v", p)
+		}
+	}
+}
+
+func TestBuildGrafanaRequestESAggregation(t *testing.T) {
+	def := Definition{
+		Kind: "grafana", Name: "es_l7", Description: "ES 七层日志分组统计", TimeoutSeconds: 15,
+		Grafana: &GrafanaConfig{ConnectionID: 1, DefaultFrom: "now-1h", DefaultTo: "now", Queries: []GrafanaQuery{{
+			RefID: "A", DatasourceUID: "es", DatasourceType: "elasticsearch", QueryMode: "count", DataType: "metrics",
+			Expr: `domain:"{{domain}}" AND status:>=500`, GroupBy: "{{group_by}}, upstream_status", GroupSize: 10, Interval: "1m",
+		}}},
+		Parameters: []Parameter{
+			{Name: "domain", Type: "string", Required: true},
+			{Name: "group_by", Type: "string", Enum: []string{"upstream_addr", "request_uri"}},
+		},
+	}
+	def.normalize()
+	if err := def.Validate(); err != nil {
+		t.Fatalf("合法的 ES 聚合配置应通过（分组字段中的占位符计为已使用）：%v", err)
+	}
+	conn := grafanaConnectionRecord{GrafanaConnection: GrafanaConnection{ID: 1, BaseURL: "https://grafana.example.com", AuthType: "bearer"}, Credentials: grafanaCredentials{Token: "t"}}
+	queryOf := func(args map[string]any) map[string]any {
+		req, _, _, err := def.buildGrafanaRequest(conn, args)
+		if err != nil {
+			t.Fatalf("构造请求失败：%v", err)
+		}
+		var payload struct {
+			Queries []map[string]any `json:"queries"`
+		}
+		body, _ := io.ReadAll(req.Body)
+		_ = json.Unmarshal(body, &payload)
+		return payload.Queries[0]
+	}
+	q := queryOf(map[string]any{"domain": "www.baidu.com", "group_by": "upstream_addr"})
+	want := map[string]any{
+		"query":     `domain:"www.baidu.com" AND status:>=500`,
+		"metrics":   []any{map[string]any{"id": "1", "type": "count"}},
+		"timeField": "@timestamp",
+		"bucketAggs": []any{
+			map[string]any{"id": "2", "type": "terms", "field": "upstream_addr", "settings": map[string]any{"size": "10", "order": "desc", "orderBy": "_count", "min_doc_count": "1"}},
+			map[string]any{"id": "3", "type": "terms", "field": "upstream_status", "settings": map[string]any{"size": "10", "order": "desc", "orderBy": "_count", "min_doc_count": "1"}},
+			map[string]any{"id": "4", "type": "date_histogram", "field": "@timestamp", "settings": map[string]any{"interval": "1m", "min_doc_count": "0"}},
+		},
+	}
+	for k, v := range want {
+		if !reflect.DeepEqual(q[k], v) {
+			t.Fatalf("ES 聚合查询体字段 %s 不符：%#v", k, q[k])
+		}
+	}
+	// 选填的分组参数未填时跳过该字段
+	if aggs := queryOf(map[string]any{"domain": "a"})["bucketAggs"].([]any); len(aggs) != 2 {
+		t.Fatalf("未填写的分组参数应被跳过：%#v", aggs)
+	}
+
+	bad := def
+	bad.Grafana = &GrafanaConfig{ConnectionID: 1, DefaultFrom: "now-1h", DefaultTo: "now", Queries: []GrafanaQuery{{
+		RefID: "A", DatasourceUID: "es", DatasourceType: "elasticsearch", QueryMode: "count", Expr: `x:"{{domain}}"`, GroupBy: "a b",
+	}}}
+	bad.Parameters = def.Parameters[:1]
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "分组字段无效") {
+		t.Fatalf("非法分组字段应被拒绝：%v", err)
 	}
 }
