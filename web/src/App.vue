@@ -84,7 +84,7 @@ const outputResult = ref<{ fields: string; body?: string; error?: string } | nul
 const tokenName = ref("");
 const createdToken = ref("");
 const tokenBusy = ref(false);
-const preview = ref<"schema" | "description" | "openapi">("schema");
+const preview = ref<"schema" | "openapi">("schema");
 const exported = ref("");
 const parameterTypes: Record<Parameter["type"], string> = {
   string: "字符串",
@@ -234,12 +234,20 @@ const mcpDescription = computed(() => {
   if (notes.length) text += `\n\n每次调用会执行全部查询，结果按查询标识分组：${notes.join("；")}`;
   return text;
 });
+// 与 tools/list 中的工具定义一致；别人共享的公共工具在 MCP 中以「名称.public.ID」出现（后端 ToolRecord.mcpName）。
+const mcpToolName = computed(() =>
+  sharedTool.value && selectedId.value !== null
+    ? `${editor.value?.name}.public.${selectedId.value}`
+    : editor.value?.name ?? "",
+);
 const previewText = computed(() =>
   preview.value === "schema"
-    ? JSON.stringify(schema.value, null, 2)
-    : preview.value === "description"
-      ? mcpDescription.value || "（未填写用途描述）"
-      : exported.value,
+    ? JSON.stringify(
+        { name: mcpToolName.value, description: mcpDescription.value, inputSchema: schema.value },
+        null,
+        2,
+      )
+    : exported.value,
 );
 const endpoint = `${window.location.origin}/mcp`;
 
@@ -1051,7 +1059,7 @@ async function previewOutput() {
   }
 }
 
-async function loadExport(format: "schema" | "description" | "openapi") {
+async function loadExport(format: "schema" | "openapi") {
   preview.value = format;
   exported.value = "";
   if (format !== "openapi" || selectedId.value === null) return;
@@ -1074,7 +1082,7 @@ function downloadExport() {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `${editor.value?.name || "tool"}-${preview.value}.${preview.value === "description" ? "txt" : "json"}`;
+  a.download = `${editor.value?.name || "tool"}-${preview.value === "schema" ? "mcp" : preview.value}.json`;
   a.click();
   URL.revokeObjectURL(url);
 }
@@ -2433,12 +2441,7 @@ onUnmounted(() => {
                   :class="{ selected: preview === 'schema' }"
                   @click="loadExport('schema')"
                 >
-                  输入结构</button
-                ><button
-                  :class="{ selected: preview === 'description' }"
-                  @click="loadExport('description')"
-                >
-                  工具描述</button
+                  MCP 定义</button
                 ><button
                   v-if="!isGrafanaEditor"
                   :disabled="selectedId === null || dirty"

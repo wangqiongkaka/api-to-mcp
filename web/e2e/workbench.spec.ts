@@ -584,10 +584,10 @@ test("管理员配置 Grafana 连接并创建多条查询工具与调试发布",
   await expect(page.getByRole("heading", { name: "调用审批" })).toHaveCount(0);
 
   await page.getByLabel("查询 A 说明").fill("主机在线状态");
-  await page.getByRole("button", { name: "工具描述", exact: true }).click();
   await expect(page.locator(".schema-preview")).toContainText("按主机 IP 联合查询 Prometheus 指标和 VictoriaLogs 日志");
   await expect(page.locator(".schema-preview")).toContainText("结果按查询标识分组：A：主机在线状态");
-  await page.getByRole("button", { name: "输入结构", exact: true }).click();
+  await expect(page.locator(".schema-preview")).toContainText(`"name": "${toolName}"`);
+  await expect(page.locator(".schema-preview")).toContainText('"inputSchema": {');
 
   await page.getByRole("button", { name: "保存草稿" }).click();
   await expect(page.getByRole("button", { name: "发送请求" })).toBeEnabled();
