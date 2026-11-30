@@ -123,6 +123,12 @@ test("注册、配置、调试、发布、导出和令牌管理", async ({ page 
     '"showAllPods": "true"',
   );
   await page.getByRole("button", { name: "返回接口库" }).click();
+  await page.getByRole("button", { name: "复制", exact: true }).click();
+  const copyRow = page.getByRole("row").filter({ hasText: "getPodInstance_copy" });
+  await expect(copyRow).toContainText("草稿");
+  page.once("dialog", (dialog) => dialog.accept());
+  await copyRow.getByRole("button", { name: "删除", exact: true }).click();
+  await expect(copyRow).toHaveCount(0);
   page.once("dialog", (dialog) => dialog.accept());
   await page.getByRole("button", { name: "删除", exact: true }).click();
   await expect(

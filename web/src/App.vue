@@ -73,6 +73,7 @@ const bodyExtractionError = ref("");
 const saving = ref(false);
 const publishing = ref(false);
 const sharing = ref(false);
+const duplicating = ref(false);
 const calling = ref(false);
 const trialPanel = ref<HTMLElement | null>(null);
 const result = ref<CallResult | null>(null);
@@ -965,6 +966,30 @@ async function toggleSharing(tool: Tool) {
   }
 }
 
+// 一键复制：用原配置新建一份当前用户的草稿（不发布、不共享），名称追加 _copy 避免重名。
+async function duplicateTool(t: Tool) {
+  const taken = new Set(
+    tools.value.filter((x) => x.ownerId === user.value?.id).map((x) => x.name.toLowerCase()),
+  );
+  const base = t.name.slice(0, 56); // 名称上限 64，留出 _copyNN
+  let name = `${base}_copy`;
+  for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${base}_copy${n}`;
+  duplicating.value = true;
+  error.value = "";
+  try {
+    const record = await api<Tool>("/tools", {
+      method: "POST",
+      body: JSON.stringify({ ...definitionOf(t), name }),
+    });
+    await refreshTools();
+    notify(`已复制为 ${record.name}（草稿）`);
+  } catch (e) {
+    error.value = message(e);
+  } finally {
+    duplicating.value = false;
+  }
+}
+
 async function removeTool(t: Tool) {
   if (!window.confirm(`确定删除 ${t.name}？删除后无法恢复。`)) return;
   try {
@@ -1432,6 +1457,7 @@ onUnmounted(() => {
                       @click="toggleSharing(t)"
                     >{{ t.public ? "取消共享" : "设为公共" }}</button>
                     <button class="text-button danger-text" @click="removeTool(t)">删除</button>
+                    <button class="text-button" :disabled="duplicating" @click="duplicateTool(t)">复制</button>
                   </template>
                 </td>
               </tr>
