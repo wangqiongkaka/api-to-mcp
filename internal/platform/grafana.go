@@ -287,7 +287,7 @@ func (a *App) fetchGrafanaDatasources(ctx context.Context, conn grafanaConnectio
 	if err != nil {
 		return nil, err
 	}
-	if !a.allowed[origin] {
+	if !a.originAllowed(origin) {
 		return nil, fmt.Errorf("该 Grafana 地址未获准访问，请联系管理员配置 UPSTREAM_ORIGINS")
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -379,7 +379,7 @@ func (a *App) grafanaConnections(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err.Error())
 		return
 	}
-	if !a.allowed[origin] {
+	if !a.originAllowed(origin) {
 		fail(w, 400, "该 Grafana 地址尚未获准访问，请先配置 UPSTREAM_ORIGINS")
 		return
 	}
@@ -471,7 +471,7 @@ func (a *App) grafanaConnection(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err.Error())
 		return
 	}
-	if !a.allowed[origin] {
+	if !a.originAllowed(origin) {
 		fail(w, 400, "该 Grafana 地址尚未获准访问，请先配置 UPSTREAM_ORIGINS")
 		return
 	}

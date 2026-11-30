@@ -3,7 +3,6 @@ package platform
 import (
 	"encoding/json"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -301,13 +300,12 @@ func (a *App) publish(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			_, origin, err := normalizeGrafanaBaseURL(conn.BaseURL)
-			if err != nil || !a.allowed[origin] {
+			if err != nil || !a.originAllowed(origin) {
 				fail(w, 400, "Grafana 地址尚未获准访问，请联系管理员配置 UPSTREAM_ORIGINS")
 				return
 			}
 		} else {
-			u, _ := url.Parse(record.URL)
-			if !a.allowed[u.Scheme+"://"+strings.ToLower(u.Host)] {
+			if !a.originAllowed(record.URL) {
 				fail(w, 400, "上游地址尚未获准访问，请联系管理员配置 UPSTREAM_ORIGINS")
 				return
 			}

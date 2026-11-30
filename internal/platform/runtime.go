@@ -52,7 +52,7 @@ func (a *App) prepare(ctx context.Context, d Definition, args map[string]any) (*
 			return nil, "", "", err
 		}
 	}
-	if !a.allowed[request.URL.Scheme+"://"+strings.ToLower(request.URL.Host)] {
+	if !a.originAllowed(request.URL.Scheme + "://" + request.URL.Host) {
 		return nil, "", "", fmt.Errorf("该上游地址未获准访问，请联系管理员配置 UPSTREAM_ORIGINS")
 	}
 	return request, resolvedFrom, resolvedTo, nil

@@ -88,10 +88,10 @@ docker compose --profile full up -d --build --wait --wait-timeout 90
 只有 `.env` 中 `UPSTREAM_ORIGINS` 列出的源地址能被发布或调用：
 
 ```dotenv
-UPSTREAM_ORIGINS=https://api.example.com
+UPSTREAM_ORIGINS=https://api.example.com,https://*.example.org
 ```
 
-每项必须是完整的协议、主机及可选端口，不能使用通配符、路径或账号信息。修改后需重启 Go 服务。不会使用系统 HTTP 代理，不跟随上游重定向；默认超时 15 秒，允许配置 1–60 秒，响应限制为 2 MiB，不自动重试写请求。
+每项必须是完整的协议、主机及可选端口，多项用英文逗号分隔，不能包含路径或账号信息。主机最左侧可写 `*.` 通配子域：`https://*.example.org` 匹配 `a.example.org`、`a.b.example.org` 等任意多级子域，但不匹配根域 `example.org`（需要时另列一项），也不匹配 `evilexample.org`；协议和端口须与配置一致（`https` 的 443、`http` 的 80 可省略）。`*` 不能出现在其他位置，也不能直接跟顶级域（如 `*.com`）或 IP，否则服务启动失败。修改后需重启 Go 服务。不会使用系统 HTTP 代理，不跟随上游重定向；默认超时 15 秒，允许配置 1–60 秒，响应限制为 2 MiB，不自动重试写请求。
 
 ## 连接 MCP 客户端
 

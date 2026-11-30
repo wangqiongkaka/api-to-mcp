@@ -10,8 +10,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -125,11 +127,11 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 		if value == "" {
 			continue
 		}
-		u, err := url.Parse(value)
-		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
-			return nil, fmt.Errorf("UPSTREAM_ORIGINS 只能包含完整的 HTTP/HTTPS 源地址")
+		key, err := parseAllowedOrigin(value)
+		if err != nil {
+			return nil, err
 		}
-		allowed[u.Scheme+"://"+strings.ToLower(u.Host)] = true
+		allowed[key] = true
 	}
 	if cfg.FeishuWebhookURL != "" {
 		if u, err := url.Parse(cfg.FeishuWebhookURL); err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
@@ -281,3 +283,56 @@ func (a *App) getTool(ctx context.Context, id int64, user User, allowPublic bool
 }
 
 func isNotFound(err error) bool { return errors.Is(err, pgx.ErrNoRows) }
+
+// originKey 把源地址规范成白名单键：主机小写、去掉末尾的点、省略协议默认端口。
+func originKey(scheme, host, port string) string {
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port != "" && !(scheme == "https" && port == "443") && !(scheme == "http" && port == "80") {
+		host += ":" + port
+	}
+	return scheme + "://" + host
+}
+
+// parseAllowedOrigin 校验 UPSTREAM_ORIGINS 的一项；* 只能作为主机最左侧整段，表示任意多级子域（不含根域本身）。
+func parseAllowedOrigin(value string) (string, error) {
+	u, err := url.Parse(value)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return "", fmt.Errorf("UPSTREAM_ORIGINS 只能包含完整的 HTTP/HTTPS 源地址：%s", value)
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if strings.Contains(host, "*") {
+		suffix, ok := strings.CutPrefix(host, "*.")
+		// shortcut: 只要求通配后至少两级（拒绝 *.com），不识别 *.com.cn 这类公共后缀；需要时接入 publicsuffix 列表。
+		if !ok || strings.Contains(suffix, "*") || !strings.Contains(suffix, ".") || slices.Contains(strings.Split(suffix, "."), "") || net.ParseIP(suffix) != nil {
+			return "", fmt.Errorf("UPSTREAM_ORIGINS 的通配符只能写成 https://*.example.com 形式：%s", value)
+		}
+	}
+	return originKey(u.Scheme, host, u.Port()), nil
+}
+
+// originAllowed 判断地址的源是否获准：精确匹配，或命中某一级父域的 *. 通配；协议与端口须一致。
+func (a *App) originAllowed(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if strings.Contains(host, "*") {
+		return false
+	}
+	if a.allowed[originKey(u.Scheme, host, u.Port())] {
+		return true
+	}
+	if net.ParseIP(host) != nil {
+		return false
+	}
+	for rest := host; strings.Contains(rest, "."); {
+		rest = rest[strings.IndexByte(rest, '.')+1:]
+		if a.allowed[originKey(u.Scheme, "*."+rest, u.Port())] {
+			return true
+		}
+	}
+	return false
+}
