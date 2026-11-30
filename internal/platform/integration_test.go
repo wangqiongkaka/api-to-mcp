@@ -919,6 +919,7 @@ func TestGrafanaIntegration(t *testing.T) {
 					DataType:         "metrics",
 					Expr:             `node_cpu_usage{instance=~"{{host_ip}}.*"}`,
 					MaxPoints:        40,
+					IncludeSeries:    true,
 					ChangePointRatio: floatPtr(0.3),
 					MaxChangePoints:  intPtr(2),
 				},

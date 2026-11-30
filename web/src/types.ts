@@ -1,3 +1,5 @@
+import { shallowRef } from "vue";
+
 export interface User {
   id: number;
   username: string;
@@ -170,47 +172,48 @@ export interface CallResult {
   outputMapped?: boolean;
 }
 
-export type GrafanaDatasourceFamily =
-  | "prometheus"
-  | "loki"
-  | "victorialogs"
-  | "clickhouse"
-  | "sql"
-  | "elasticsearch"
-  | "generic";
+export interface GrafanaQueryMode {
+  value: string;
+  label: string;
+}
 
-export function grafanaDatasourceFamily(dsType: string): GrafanaDatasourceFamily {
+// 数据源注册表由后端 /api/grafana/datasource-types 下发（internal/platform/grafana_datasource.go），前端不再维护副本。
+export interface GrafanaDatasourceSpec {
+  family: string;
+  keywords: string[];
+  defaultDataType: GrafanaDataType;
+  placeholder: string;
+  modes: GrafanaQueryMode[];
+  options: string[];
+}
+
+const unknownDatasource: GrafanaDatasourceSpec = {
+  family: "generic",
+  keywords: [],
+  defaultDataType: "metrics",
+  placeholder: "输入查询语句，使用 {{host_ip}} 声明变量",
+  modes: [],
+  options: [],
+};
+
+// 登录后加载（afterLogin），加载前按未识别数据源处理。
+export const grafanaDatasourceSpecs = shallowRef<{ specs: GrafanaDatasourceSpec[]; fallback: GrafanaDatasourceSpec }>({
+  specs: [],
+  fallback: unknownDatasource,
+});
+
+export function grafanaSpecOf(dsType: string): GrafanaDatasourceSpec {
   const t = (dsType || "").trim().toLowerCase();
-  if (t.includes("victoriametrics-logs") || t.includes("victorialogs") || t.includes("vmlogs")) {
-    return "victorialogs";
-  }
-  if (t.includes("loki")) return "loki";
-  if (t.includes("prometheus") || t.includes("victoriametrics")) return "prometheus";
-  if (t.includes("clickhouse")) return "clickhouse";
-  if (
-    t.includes("mysql") ||
-    t.includes("postgres") ||
-    t.includes("mssql") ||
-    t.includes("sqlite") ||
-    t.includes("trino") ||
-    t.includes("oracle") ||
-    t.includes("snowflake")
-  ) {
-    return "sql";
-  }
-  if (t.includes("elasticsearch") || t.includes("opensearch")) return "elasticsearch";
-  return "generic";
+  const { specs, fallback } = grafanaDatasourceSpecs.value;
+  return specs.find((spec) => spec.keywords.some((kw) => t.includes(kw))) ?? fallback;
+}
+
+export function grafanaDatasourceFamily(dsType: string): string {
+  return grafanaSpecOf(dsType).family;
 }
 
 export function defaultGrafanaDataType(dsType: string): GrafanaDataType {
-  switch (grafanaDatasourceFamily(dsType)) {
-    case "loki":
-    case "victorialogs":
-    case "elasticsearch":
-      return "logs";
-    default:
-      return "metrics";
-  }
+  return grafanaSpecOf(dsType).defaultDataType;
 }
 
 export function emptyGrafanaQuery(refId = "A", previous?: GrafanaQuery): GrafanaQuery {
@@ -334,8 +337,9 @@ export function definitionOf(d: Definition): Definition {
                   maxPoints: isMetrics ? optionalNumber(q.maxPoints) : undefined,
                   changePointRatio: isMetrics ? optionalNumber(q.changePointRatio) : undefined,
                   maxChangePoints: isMetrics ? optionalNumber(q.maxChangePoints) : undefined,
-                  groupBy: esAggregation(q) ? q.groupBy?.trim() || undefined : undefined,
-                  groupSize: esAggregation(q) ? optionalNumber(q.groupSize) : undefined,
+                  // 只有 ES 有 count 模式；不依赖注册表是否已加载，非 ES 的残留由后端规范化清掉。
+                  groupBy: q.queryMode === "count" ? q.groupBy?.trim() || undefined : undefined,
+                  groupSize: q.queryMode === "count" ? optionalNumber(q.groupSize) : undefined,
                   logProcessors:
                     !isMetrics && q.logProcessors?.length
                       ? q.logProcessors.map((p) => ({

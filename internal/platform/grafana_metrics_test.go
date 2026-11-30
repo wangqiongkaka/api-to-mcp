@@ -3,6 +3,7 @@ package platform
 import (
 	"encoding/json"
 	"math"
+	"strings"
 	"testing"
 	"time"
 )
@@ -289,5 +290,35 @@ func TestValidateMetricsAnalysisConfig(t *testing.T) {
 				t.Fatalf("非法场景 %s 应校验失败", tc.name)
 			}
 		})
+	}
+}
+
+func TestFormatGrafanaInstantMetricsReturnsRawRows(t *testing.T) {
+	raw := []byte(`{"results":{"A":{"status":200,"frames":[{
+		"schema":{"name":"cpu","fields":[
+			{"name":"Time","type":"time"},
+			{"name":"Value","type":"number","labels":{"mode":"user"}}
+		]},
+		"data":{"values":[[1700000000000],[12.5]]}
+	}]}}}`)
+	q := GrafanaQuery{RefID: "A", DatasourceType: "prometheus", DataType: "metrics", QueryMode: "instant", IncludeSeries: true}
+	out, err := formatGrafanaResponse("now-5m", "now", []GrafanaQuery{q}, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(out)
+	for _, unwanted := range []string{`"stats"`, `"changePoints"`, `"series"`, `"totalPoints"`} {
+		if strings.Contains(s, unwanted) {
+			t.Fatalf("即时查询不应做时序分析，却包含 %s：%s", unwanted, s)
+		}
+	}
+	if !strings.Contains(s, `"rows":[{"Time":"2023-11-14T22:13:20Z","Value":12.5}]`) || !strings.Contains(s, `"mode":"user"`) {
+		t.Fatalf("即时查询应按原始行返回并保留标签：%s", s)
+	}
+
+	def := Definition{Kind: "grafana", Grafana: &GrafanaConfig{Queries: []GrafanaQuery{q}}}
+	def.normalize()
+	if got := def.Grafana.Queries[0]; got.IncludeSeries || got.MaxPoints != 0 {
+		t.Fatalf("即时查询应在规范化时清掉时序分析参数：%#v", got)
 	}
 }

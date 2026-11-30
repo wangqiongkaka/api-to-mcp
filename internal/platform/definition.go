@@ -85,6 +85,9 @@ func (d *Definition) normalize() {
 				if !q.esAggregation() {
 					q.GroupBy, q.GroupSize = "", 0
 				}
+				if q.QueryMode == "instant" {
+					q.MaxPoints, q.IncludeSeries, q.ChangePointRatio, q.MaxChangePoints = 0, false, nil, nil
+				}
 				q.LogProcessors = normalizeLogProcessors(q.LogProcessors)
 			}
 		}
@@ -99,6 +102,26 @@ func (d *Definition) normalize() {
 
 func (d Definition) isGrafana() bool {
 	return d.Kind == "grafana"
+}
+
+// mcpDescription 是 tools/list 里交给 LLM 的工具描述；前端「工具预览 → 工具描述」按同样规则生成，修改时两边同步。
+func (d Definition) mcpDescription() string {
+	description := d.Description
+	if d.Approval != nil && !d.isGrafana() {
+		description += "\n\n调用需审批：提交后不会立即执行，审批通过后由平台执行并保存结果。"
+	}
+	if d.isGrafana() && d.Grafana != nil {
+		var notes []string
+		for _, q := range d.Grafana.Queries {
+			if q.Description != "" {
+				notes = append(notes, q.RefID+"："+q.Description)
+			}
+		}
+		if len(notes) > 0 {
+			description += "\n\n每次调用会执行全部查询，结果按查询标识分组：" + strings.Join(notes, "；")
+		}
+	}
+	return description
 }
 
 func (d Definition) effectiveMethod() string {

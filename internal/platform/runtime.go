@@ -138,21 +138,7 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	server := mcp.NewServer(&mcp.Implementation{Name: "api-to-mcp", Version: "0.1.0"}, nil)
 	for _, record := range tools {
-		id, name, description := record.ID, record.mcpName(user.ID), record.Description
-		if record.Approval != nil && !record.isGrafana() {
-			description += "\n\n调用需审批：提交后不会立即执行，审批通过后由平台执行并保存结果。"
-		}
-		if record.isGrafana() && record.Grafana != nil {
-			var notes []string
-			for _, q := range record.Grafana.Queries {
-				if q.Description != "" {
-					notes = append(notes, q.RefID+"："+q.Description)
-				}
-			}
-			if len(notes) > 0 {
-				description += "\n\n每次调用会执行全部查询，结果按查询标识分组：" + strings.Join(notes, "；")
-			}
-		}
+		id, name, description := record.ID, record.mcpName(user.ID), record.mcpDescription()
 		server.AddTool(&mcp.Tool{Name: name, Description: description, InputSchema: record.InputSchema()}, func(ctx context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			tool, err := a.getTool(ctx, id, User{ID: user.ID}, true)
 			if err != nil || !tool.Published || tool.mcpName(user.ID) != name {

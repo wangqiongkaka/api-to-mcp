@@ -3,6 +3,7 @@ package platform
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -11,6 +12,9 @@ import (
 type grafanaRenderValue struct {
 	text    string
 	trusted bool
+	// list 为数组参数的元素；isList 为 true 时只能写在正则匹配（如 =~ "..."）的引号内。
+	list   []string
+	isList bool
 }
 
 type quoteEscape int
@@ -27,36 +31,10 @@ type grafanaDialect struct {
 	quotes        map[byte]quoteEscape
 	lineComments  []string
 	blockComments bool
-	postgresE     bool // E'...' 字符串支持反斜杠转义
-	luceneEscape  bool // 引号外再转义 Lucene 保留字符
-	numericOnly   bool // SQL 中引号外的单词会被当作列名，客户端值只允许数字
-}
-
-// grafanaDialectOf 按数据源类型选择字面量与注释规则；MySQL 与 PostgreSQL 的反斜杠规则相反，需按具体类型区分。
-func grafanaDialectOf(dsType string) grafanaDialect {
-	t := strings.ToLower(dsType)
-	switch grafanaDatasourceFamily(dsType) {
-	case "victorialogs":
-		return grafanaDialect{quotes: map[byte]quoteEscape{'"': escapeBackslash, '\'': escapeBackslash, '`': escapeRaw}, lineComments: []string{"#"}}
-	case "loki":
-		return grafanaDialect{quotes: map[byte]quoteEscape{'"': escapeBackslash, '`': escapeRaw}, lineComments: []string{"#"}}
-	case "prometheus":
-		return grafanaDialect{quotes: map[byte]quoteEscape{'"': escapeBackslash, '\'': escapeBackslash, '`': escapeRaw}, lineComments: []string{"#"}}
-	case "clickhouse":
-		return grafanaDialect{quotes: map[byte]quoteEscape{'\'': escapeBackslashDouble, '"': escapeBackslashDouble, '`': escapeBackslashDouble}, lineComments: []string{"--", "#"}, blockComments: true, numericOnly: true}
-	case "sql":
-		switch {
-		case strings.Contains(t, "mysql"):
-			return grafanaDialect{quotes: map[byte]quoteEscape{'\'': escapeBackslashDouble, '"': escapeBackslashDouble, '`': escapeDouble}, lineComments: []string{"--", "#"}, blockComments: true, numericOnly: true}
-		case strings.Contains(t, "snowflake"):
-			return grafanaDialect{quotes: map[byte]quoteEscape{'\'': escapeBackslashDouble, '"': escapeDouble}, lineComments: []string{"--", "//"}, blockComments: true, numericOnly: true}
-		}
-		return grafanaDialect{quotes: map[byte]quoteEscape{'\'': escapeDouble, '"': escapeDouble}, lineComments: []string{"--"}, blockComments: true, postgresE: strings.Contains(t, "postgres"), numericOnly: true}
-	case "elasticsearch":
-		return grafanaDialect{quotes: map[byte]quoteEscape{'"': escapeBackslash}, luceneEscape: true}
-	default:
-		return grafanaDialect{quotes: map[byte]quoteEscape{'"': escapeStrict, '\'': escapeStrict, '`': escapeStrict}}
-	}
+	postgresE     bool     // E'...' 字符串支持反斜杠转义
+	luceneEscape  bool     // 引号外再转义 Lucene 保留字符
+	numericOnly   bool     // SQL 中引号外的单词会被当作列名，客户端值只允许数字
+	regexOps      []string // 紧挨在引号前、表示正则匹配的运算符（如 =~）；数组参数只能写在这类引号内
 }
 
 var (
@@ -109,6 +87,7 @@ func renderGrafanaExpr(expr, dsType, refID string, values map[string]grafanaRend
 	var out strings.Builder
 	var quote byte
 	kind := escapeBackslash
+	quoteRegex := false // 当前引号紧跟在正则匹配运算符之后
 	inLine, inBlock := false, false
 	for i := 0; i < len(expr); {
 		if expr[i] == '{' && strings.HasPrefix(expr[i:], "{{") {
@@ -116,9 +95,16 @@ func renderGrafanaExpr(expr, dsType, refID string, values map[string]grafanaRend
 				v := values[m[1]]
 				var text string
 				var err error
-				if quote != 0 && !inLine && !inBlock {
+				switch {
+				case v.isList:
+					if quote == 0 || inLine || inBlock || !quoteRegex {
+						err = arrayPlacementError(d)
+					} else {
+						text, err = escapeQuoted(regexAlternation(v.list), quote, kind)
+					}
+				case quote != 0 && !inLine && !inBlock:
 					text, err = escapeQuoted(v.text, quote, kind)
-				} else {
+				default:
 					text, err = escapeUnquoted(v, d)
 				}
 				if err != nil {
@@ -172,6 +158,8 @@ func renderGrafanaExpr(expr, dsType, refID string, values map[string]grafanaRend
 			if !inLine {
 				if k, ok := d.quotes[c]; ok {
 					quote, kind = c, k
+					before := strings.TrimRight(out.String(), " \t")
+					quoteRegex = slices.ContainsFunc(d.regexOps, func(op string) bool { return strings.HasSuffix(before, op) })
 					if d.postgresE && c == '\'' && i > 0 && (expr[i-1] == 'E' || expr[i-1] == 'e') && (i == 1 || !isIdentByte(expr[i-2])) {
 						kind = escapeBackslashDouble
 					}
@@ -217,4 +205,21 @@ func escapeUnquoted(v grafanaRenderValue, d grafanaDialect) (string, error) {
 		return luceneReservedChars.Replace(v.text), nil
 	}
 	return v.text, nil
+}
+
+// regexAlternation 把数组元素转成按字面量精确匹配的正则：逐个转义元字符后用分组包住，
+// 占位符前后还写了其他内容（如 {{host_ip}}:9100）时也只对整组生效。
+func regexAlternation(items []string) string {
+	quoted := make([]string, len(items))
+	for i, item := range items {
+		quoted[i] = regexp.QuoteMeta(item)
+	}
+	return "(?:" + strings.Join(quoted, "|") + ")"
+}
+
+func arrayPlacementError(d grafanaDialect) error {
+	if len(d.regexOps) == 0 {
+		return fmt.Errorf("是数组，所在数据源暂不支持数组参数")
+	}
+	return fmt.Errorf("是数组，只能写在 %s 正则匹配的引号内，如 label%s\"{{参数}}\"", strings.Join(d.regexOps, "、"), d.regexOps[0])
 }

@@ -144,7 +144,7 @@ func TestGrafanaDefinitionValidateAndSchema(t *testing.T) {
 		}},
 		{"空占位符", func(d *Definition) { d.Grafana.Queries[0].Expr = `up{instance="{{}}"}` }},
 		{"RefID 重复", func(d *Definition) { d.Grafana.Queries[1].RefID = "a" }},
-		{"数组参数不支持", func(d *Definition) { d.Parameters[0].Type = "array" }},
+		{"数组参数不能用于 VictoriaLogs", func(d *Definition) { d.Parameters[0].Type = "array" }},
 		{"说明超长", func(d *Definition) { d.Grafana.Queries[0].Description = strings.Repeat("说", 201) }},
 		{"非法 dataType", func(d *Definition) { d.Grafana.Queries[0].DataType = "traces" }},
 		{"不支持调用审批", func(d *Definition) { d.Approval = &ApprovalRule{Approver: "self"} }},
@@ -510,5 +510,21 @@ func TestBuildGrafanaRequestESAggregation(t *testing.T) {
 	bad.Parameters = def.Parameters[:1]
 	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "分组字段无效") {
 		t.Fatalf("非法分组字段应被拒绝：%v", err)
+	}
+}
+
+func TestMCPDescriptionIncludesQueryNotes(t *testing.T) {
+	d := Definition{Kind: "grafana", Description: "主机 CPU 使用率", Grafana: &GrafanaConfig{Queries: []GrafanaQuery{
+		{RefID: "A", Description: "按 mode 拆分的 CPU 使用率（%）"},
+		{RefID: "B"},
+		{RefID: "C", Description: "CPU 核数"},
+	}}}
+	want := "主机 CPU 使用率\n\n每次调用会执行全部查询，结果按查询标识分组：A：按 mode 拆分的 CPU 使用率（%）；C：CPU 核数"
+	if got := d.mcpDescription(); got != want {
+		t.Fatalf("MCP 工具描述不符：\n%s", got)
+	}
+	plain := Definition{Kind: "http", Description: "查询订单", Approval: &ApprovalRule{Approver: "self"}}
+	if got := plain.mcpDescription(); !strings.HasPrefix(got, "查询订单\n\n调用需审批") {
+		t.Fatalf("开启审批的 HTTP 接口应附加审批说明：%s", got)
 	}
 }

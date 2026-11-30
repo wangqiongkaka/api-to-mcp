@@ -11,7 +11,6 @@ import (
 	"regexp"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -59,42 +58,6 @@ type GrafanaQuery struct {
 	// ES 聚合统计（queryMode = count）：按字段分组（逗号分隔，可含 {{变量}}）与每组条数，Interval 非空时再按时间分桶。
 	GroupBy   string `json:"groupBy,omitempty"`
 	GroupSize int    `json:"groupSize,omitempty"`
-}
-
-func (q GrafanaQuery) esAggregation() bool {
-	return grafanaDatasourceFamily(q.DatasourceType) == "elasticsearch" && q.QueryMode == "count"
-}
-
-var esFieldName = regexp.MustCompile(`^[A-Za-z0-9_.@-]{1,128}$`)
-
-// renderESGroupBy 把分组字段中的占位符替换为参数值；未填的字段跳过，其余必须是合法字段名。
-func renderESGroupBy(q GrafanaQuery, values map[string]grafanaRenderValue) ([]string, error) {
-	var fields []string
-	for _, part := range strings.Split(q.GroupBy, ",") {
-		name := strings.TrimSpace(grafanaVarPattern.ReplaceAllStringFunc(part, func(m string) string {
-			return values[m[2:len(m)-2]].text
-		}))
-		if name == "" {
-			continue
-		}
-		if !esFieldName.MatchString(name) {
-			return nil, fmt.Errorf("查询 %s 的分组字段无效：%s", q.RefID, name)
-		}
-		fields = append(fields, name)
-	}
-	if len(fields) == 0 && strings.TrimSpace(q.Interval) == "" {
-		return nil, fmt.Errorf("查询 %s 的聚合统计缺少分组字段或时间分桶间隔", q.RefID)
-	}
-	return fields, nil
-}
-
-func defaultGrafanaDataType(dsType string) string {
-	switch grafanaDatasourceFamily(dsType) {
-	case "loki", "victorialogs", "elasticsearch":
-		return "logs"
-	default:
-		return "metrics"
-	}
 }
 
 func (q GrafanaQuery) resolvedDataType() string {
@@ -627,9 +590,9 @@ func (d Definition) validateGrafana() error {
 			return fmt.Errorf("参数内容过长：%s", p.Name)
 		}
 		switch p.Type {
-		case "string", "boolean", "integer", "number":
-		case "array", "object":
-			return fmt.Errorf("Grafana 查询语句占位符参数不支持数组或对象类型：%s", p.Name)
+		case "string", "boolean", "integer", "number", "array":
+		case "object":
+			return fmt.Errorf("Grafana 查询语句占位符参数不支持对象类型：%s", p.Name)
 		default:
 			return fmt.Errorf("参数类型无效：%s", p.Name)
 		}
@@ -646,8 +609,14 @@ func (d Definition) validateGrafana() error {
 			return fmt.Errorf("Grafana 查询参数位置无效：%s", p.Name)
 		}
 		if p.Fixed {
-			if _, err := fixedValue(p); err != nil {
+			v, err := fixedValue(p)
+			if err != nil {
 				return err
+			}
+			if p.Type == "array" {
+				if _, err := grafanaArrayItems(p.Name, v); err != nil {
+					return err
+				}
 			}
 		}
 		paramByName[p.Name] = p
@@ -725,6 +694,9 @@ func (d Definition) validateGrafana() error {
 			}
 			usedParams[name] = true
 		}
+		if err := checkGrafanaArrayPlacement(q, paramByName); err != nil {
+			return err
+		}
 	}
 	for _, p := range d.Parameters {
 		if !usedParams[p.Name] {
@@ -770,7 +742,13 @@ func (d Definition) grafanaInputSchema() map[string]any {
 		if p.Fixed {
 			continue
 		}
-		properties[p.Name] = p.schema()
+		schema := p.schema()
+		if p.Type == "array" {
+			// Grafana 数组参数只接受字符串元素（在正则匹配中展开），上限与调用时校验一致。
+			schema["items"] = map[string]any{"type": "string"}
+			schema["maxItems"] = grafanaMaxArrayItems
+		}
+		properties[p.Name] = schema
 		if p.requiresValue() {
 			required = append(required, p.Name)
 		}
@@ -868,6 +846,23 @@ func (d Definition) buildGrafanaRequest(conn grafanaConnectionRecord, args map[s
 				}
 			}
 		}
+		if p.Type == "array" && (p.Fixed || exists) {
+			items, err := grafanaArrayItems(p.Name, value)
+			if err != nil {
+				return nil, "", "", err
+			}
+			if len(items) > 0 {
+				values[p.Name] = grafanaRenderValue{list: items, isList: true, trusted: true}
+				filled[p.Name] = true
+				continue
+			}
+			// 空数组视为未填写：必填时报缺参，选填时按未填处理（可选片段 [[...]] 会被删除）。
+			exists = false
+			if p.Fixed {
+				values[p.Name] = grafanaRenderValue{trusted: true}
+				continue
+			}
+		}
 		if !p.Fixed && !exists {
 			if p.NonEmpty {
 				return nil, "", "", fmt.Errorf("参数 %s 不能为空", p.Name)
@@ -924,148 +919,6 @@ func (d Definition) buildGrafanaRequest(conn grafanaConnectionRecord, args map[s
 		return nil, "", "", err
 	}
 	return req, resolvedFrom, resolvedTo, nil
-}
-
-func grafanaDatasourceFamily(dsType string) string {
-	t := strings.ToLower(strings.TrimSpace(dsType))
-	switch {
-	case strings.Contains(t, "victoriametrics-logs") || strings.Contains(t, "victorialogs") || strings.Contains(t, "vmlogs"):
-		return "victorialogs"
-	case strings.Contains(t, "loki"):
-		return "loki"
-	case strings.Contains(t, "prometheus") || strings.Contains(t, "victoriametrics"):
-		return "prometheus"
-	case strings.Contains(t, "clickhouse"):
-		return "clickhouse"
-	case strings.Contains(t, "mysql") || strings.Contains(t, "postgres") || strings.Contains(t, "mssql") || strings.Contains(t, "sqlite") || strings.Contains(t, "trino") || strings.Contains(t, "oracle") || strings.Contains(t, "snowflake"):
-		return "sql"
-	case strings.Contains(t, "elasticsearch") || strings.Contains(t, "opensearch"):
-		return "elasticsearch"
-	default:
-		return "generic"
-	}
-}
-
-func buildGrafanaQueryPayload(q GrafanaQuery, renderedExpr string, groupBy []string) map[string]any {
-	ds := map[string]any{
-		"uid":  strings.TrimSpace(q.DatasourceUID),
-		"type": strings.TrimSpace(q.DatasourceType),
-	}
-	item := map[string]any{
-		"refId":      strings.TrimSpace(q.RefID),
-		"datasource": ds,
-	}
-	switch grafanaDatasourceFamily(q.DatasourceType) {
-	case "prometheus":
-		instant := q.QueryMode == "instant"
-		item["expr"] = renderedExpr
-		item["instant"] = instant
-		item["range"] = !instant
-		if q.Interval != "" {
-			item["interval"] = strings.TrimSpace(q.Interval)
-		}
-		if q.MaxDataPoints > 0 {
-			item["maxDataPoints"] = q.MaxDataPoints
-		}
-	case "loki":
-		mode := q.QueryMode
-		if mode != "instant" && mode != "range" {
-			mode = "range"
-		}
-		maxLines := q.MaxLines
-		if maxLines <= 0 {
-			maxLines = 100
-		}
-		item["expr"] = renderedExpr
-		item["queryType"] = mode
-		item["maxLines"] = maxLines
-		if q.Interval != "" {
-			item["interval"] = strings.TrimSpace(q.Interval)
-		}
-	case "victorialogs":
-		mode := q.QueryMode
-		switch mode {
-		case "instant", "stats", "statsRange", "hits":
-		default:
-			mode = "instant"
-		}
-		maxLines := q.MaxLines
-		if maxLines <= 0 {
-			maxLines = 100
-		}
-		item["expr"] = renderedExpr
-		item["queryType"] = mode
-		item["maxLines"] = maxLines
-		if q.Interval != "" {
-			item["step"] = strings.TrimSpace(q.Interval)
-			item["interval"] = strings.TrimSpace(q.Interval)
-		}
-	case "clickhouse":
-		formatCode := 1 // 1 = Table, 0 = TimeSeries
-		if q.QueryMode == "time_series" {
-			formatCode = 0
-		}
-		item["rawSql"] = renderedExpr
-		item["queryType"] = "sql"
-		item["format"] = formatCode
-	case "sql":
-		format := q.QueryMode
-		if format != "table" && format != "time_series" {
-			format = "table"
-		}
-		item["rawSql"] = renderedExpr
-		item["rawQuery"] = true
-		item["format"] = format
-	case "elasticsearch":
-		if q.esAggregation() {
-			item["query"] = renderedExpr
-			item["metrics"] = []map[string]any{{"id": "1", "type": "count"}}
-			size := q.GroupSize
-			if size <= 0 {
-				size = 20
-			}
-			aggs := make([]map[string]any, 0, len(groupBy)+1)
-			for _, field := range groupBy {
-				aggs = append(aggs, map[string]any{
-					"id": strconv.Itoa(len(aggs) + 2), "type": "terms", "field": field,
-					"settings": map[string]any{"size": strconv.Itoa(size), "order": "desc", "orderBy": "_count", "min_doc_count": "1"},
-				})
-			}
-			timeField := strings.TrimSpace(q.TimeField)
-			if timeField == "" {
-				timeField = "@timestamp"
-			}
-			if interval := strings.TrimSpace(q.Interval); interval != "" {
-				// 按时间分桶须放在最后一层，Grafana 才会按时序返回。
-				aggs = append(aggs, map[string]any{
-					"id": strconv.Itoa(len(aggs) + 2), "type": "date_histogram", "field": timeField,
-					"settings": map[string]any{"interval": interval, "min_doc_count": "0"},
-				})
-			}
-			item["bucketAggs"] = aggs
-			item["timeField"] = timeField
-			break
-		}
-		metricType := q.QueryMode
-		if metricType != "raw_data" && metricType != "logs" {
-			metricType = "raw_data"
-		}
-		size := q.MaxLines
-		if size <= 0 {
-			size = 100
-		}
-		item["query"] = renderedExpr
-		item["metrics"] = []map[string]any{
-			{"id": "1", "type": metricType, "settings": map[string]any{"size": strconv.Itoa(size)}},
-		}
-		item["bucketAggs"] = []any{}
-		if strings.TrimSpace(q.TimeField) != "" {
-			item["timeField"] = strings.TrimSpace(q.TimeField)
-		}
-	default:
-		item["expr"] = renderedExpr
-	}
-	return item
 }
 
 type grafanaDSResponse struct {
@@ -1186,7 +1039,8 @@ func formatGrafanaResponse(from, to string, queries []GrafanaQuery, raw []byte) 
 					notices = append(notices, notice.Text)
 				}
 			}
-			if found && dt == "metrics" {
+			// 即时查询每条序列只有一个点，降采样与突变检测没有意义，直接按原始行返回。
+			if found && dt == "metrics" && q.QueryMode != "instant" {
 				if tsItems, ok := buildTimeSeriesItems(frame, notices, q); ok {
 					entry.Frames = append(entry.Frames, tsItems...)
 					continue
@@ -1248,4 +1102,55 @@ func formatGrafanaResponse(from, to string, queries []GrafanaQuery, raw []byte) 
 		out.Results[refID] = entry
 	}
 	return json.Marshal(out)
+}
+
+const grafanaMaxArrayItems = 50
+
+// grafanaArrayItems 校验数组参数：元素须为非空字符串（去掉首尾空白），最多 grafanaMaxArrayItems 个。
+func grafanaArrayItems(name string, value any) ([]string, error) {
+	raw, ok := value.([]any)
+	if !ok {
+		return nil, fmt.Errorf("参数 %s 的类型应为 array", name)
+	}
+	if len(raw) > grafanaMaxArrayItems {
+		return nil, fmt.Errorf("参数 %s 最多包含 %d 个值", name, grafanaMaxArrayItems)
+	}
+	items := make([]string, 0, len(raw))
+	for _, v := range raw {
+		s, ok := v.(string)
+		s = strings.TrimSpace(s)
+		if !ok || s == "" || len(s) > 256 {
+			return nil, fmt.Errorf("参数 %s 的每个值都须为 1–256 字节的非空字符串", name)
+		}
+		items = append(items, s)
+	}
+	return items, nil
+}
+
+// checkGrafanaArrayPlacement 在保存时用调用时的同一个渲染器空跑一遍，确认数组参数只出现在正则匹配的引号内。
+func checkGrafanaArrayPlacement(q GrafanaQuery, params map[string]Parameter) error {
+	values := map[string]grafanaRenderValue{"from": {text: "x", trusted: true}, "to": {text: "x", trusted: true}}
+	filled := map[string]bool{"from": true, "to": true}
+	hasArray := false
+	for name, p := range params {
+		filled[name] = true
+		if p.Type == "array" {
+			values[name] = grafanaRenderValue{list: []string{"x"}, isList: true}
+			hasArray = true
+		} else {
+			values[name] = grafanaRenderValue{text: "x", trusted: true}
+		}
+	}
+	if !hasArray {
+		return nil
+	}
+	if _, err := renderGrafanaExpr(resolveOptionalSegments(q.Expr, filled), q.DatasourceType, q.RefID, values); err != nil {
+		return err
+	}
+	if q.esAggregation() {
+		if _, err := renderESGroupBy(q, values); err != nil {
+			return err
+		}
+	}
+	return nil
 }

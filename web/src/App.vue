@@ -25,7 +25,8 @@ import {
   emptyDefinition,
   emptyGrafanaDefinition,
   emptyGrafanaQuery,
-  grafanaDatasourceFamily,
+  grafanaDatasourceSpecs,
+  grafanaSpecOf,
   podExample,
 } from "./types";
 import { extractPointerSample, responsePaths } from "./outputPaths";
@@ -82,7 +83,7 @@ const outputResult = ref<{ fields: string; body?: string; error?: string } | nul
 const tokenName = ref("");
 const createdToken = ref("");
 const tokenBusy = ref(false);
-const preview = ref<"schema" | "openapi">("schema");
+const preview = ref<"schema" | "description" | "openapi">("schema");
 const exported = ref("");
 const parameterTypes: Record<Parameter["type"], string> = {
   string: "字符串",
@@ -92,11 +93,13 @@ const parameterTypes: Record<Parameter["type"], string> = {
   object: "对象",
   array: "数组",
 };
-const grafanaParameterTypes: Record<"string" | "boolean" | "integer" | "number", string> = {
+const grafanaParameterTypes: Record<"string" | "boolean" | "integer" | "number" | "array", string> = {
   string: "字符串",
   boolean: "布尔值",
   integer: "整数",
   number: "数值",
+  // 仅能写在 Prometheus/Loki 的 =~ / !~ 正则匹配引号内，后端展开为 (?:a|b)
+  array: "数组",
 };
 const isGrafanaEditor = computed(() => editor.value?.kind === "grafana");
 const grafanaPlaceholderNames = computed(() => {
@@ -195,7 +198,9 @@ const schema = computed(() => {
       type: p.type,
       description: p.description,
       ...(p.type === "array"
-        ? { items: {}, ...(p.nonEmpty ? { minItems: 1 } : {}) }
+        ? isGrafanaEditor.value
+          ? { items: { type: "string" }, ...(p.nonEmpty ? { minItems: 1 } : {}), maxItems: 50 }
+          : { items: {}, ...(p.nonEmpty ? { minItems: 1 } : {}) }
         : {}),
       ...(p.nonEmpty && p.type === "string" ? { pattern: "\\S" } : {}),
       ...(p.nonEmpty && p.type === "object" ? { minProperties: 1 } : {}),
@@ -214,10 +219,26 @@ const schema = computed(() => {
     ...(filters.length ? { description: `请填写 ${filters.join(" 或 ")}` } : {}),
   };
 });
+// 与后端 Definition.mcpDescription 保持一致：这是 tools/list 里 LLM 实际看到的工具描述。
+const mcpDescription = computed(() => {
+  const d = editor.value;
+  if (!d) return "";
+  let text = d.description;
+  if (d.approval && d.kind !== "grafana") text += "\n\n调用需审批：提交后不会立即执行，审批通过后由平台执行并保存结果。";
+  const notes = d.kind === "grafana"
+    ? (d.grafana?.queries ?? [])
+        .filter((q) => q.description?.trim())
+        .map((q) => `${q.refId.trim()}：${q.description!.trim()}`)
+    : [];
+  if (notes.length) text += `\n\n每次调用会执行全部查询，结果按查询标识分组：${notes.join("；")}`;
+  return text;
+});
 const previewText = computed(() =>
   preview.value === "schema"
     ? JSON.stringify(schema.value, null, 2)
-    : exported.value,
+    : preview.value === "description"
+      ? mcpDescription.value || "（未填写用途描述）"
+      : exported.value,
 );
 const endpoint = `${window.location.origin}/mcp`;
 
@@ -324,6 +345,9 @@ async function afterLogin() {
     loadApprovals(),
     api<{ allowedOrigins: string[] }>("/settings").then((s) => {
       allowedOrigins.value = s.allowedOrigins;
+    }),
+    api<typeof grafanaDatasourceSpecs.value>("/grafana/datasource-types").then((s) => {
+      grafanaDatasourceSpecs.value = s;
     }),
   ]);
 }
@@ -484,7 +508,7 @@ function removeGrafanaQuery(index: number) {
 
 function clearQueryTypeSpecificFields(q: GrafanaQuery) {
   if (q.dataType !== "logs") q.logProcessors = undefined;
-  if (q.dataType !== "metrics") {
+  if (q.dataType !== "metrics" || q.queryMode === "instant") {
     q.maxPoints = undefined;
     q.includeSeries = undefined;
     q.changePointRatio = undefined;
@@ -531,57 +555,15 @@ function selectQueryDatasource(q: GrafanaQuery, uid: string) {
 }
 
 function queryExprPlaceholder(dsType: string) {
-  switch (grafanaDatasourceFamily(dsType)) {
-    case "prometheus":
-      return '例如：up{instance=~"{{host_ip}}.*"}';
-    case "loki":
-      return '例如：{host="{{host_ip}}"} |= "error"';
-    case "victorialogs":
-      return '例如：host:"{{host_ip}}" AND _msg:error';
-    case "clickhouse":
-    case "sql":
-      return "例如：SELECT * FROM events WHERE host_ip = '{{host_ip}}' LIMIT 100";
-    case "elasticsearch":
-      return '例如：host.ip:"{{host_ip}}" AND level:error';
-    default:
-      return '输入查询语句，使用 {{host_ip}} 声明变量';
-  }
+  return grafanaSpecOf(dsType).placeholder;
 }
 
-function queryModeOptions(dsType: string): Array<{ value: string; label: string }> {
-  switch (grafanaDatasourceFamily(dsType)) {
-    case "prometheus":
-      return [
-        { value: "", label: "区间查询（range，默认）" },
-        { value: "instant", label: "即时查询（instant）" },
-      ];
-    case "loki":
-      return [
-        { value: "", label: "区间查询（range，默认）" },
-        { value: "instant", label: "即时查询（instant）" },
-      ];
-    case "victorialogs":
-      return [
-        { value: "", label: "日志列表（instant，默认）" },
-        { value: "stats", label: "聚合统计（stats）" },
-        { value: "statsRange", label: "区间统计（statsRange）" },
-        { value: "hits", label: "命中分布（hits）" },
-      ];
-    case "clickhouse":
-    case "sql":
-      return [
-        { value: "", label: "表格（table，默认）" },
-        { value: "time_series", label: "时序（time_series）" },
-      ];
-    case "elasticsearch":
-      return [
-        { value: "", label: "原始文档（raw_data，默认）" },
-        { value: "logs", label: "日志（logs）" },
-        { value: "count", label: "聚合统计（count）" },
-      ];
-    default:
-      return [];
-  }
+function queryModeOptions(dsType: string) {
+  return grafanaSpecOf(dsType).modes;
+}
+
+function queryOptionEnabled(q: GrafanaQuery, option: string) {
+  return grafanaSpecOf(q.datasourceType).options.includes(option);
 }
 
 function extractGrafanaParameters() {
@@ -1044,10 +1026,10 @@ async function previewOutput() {
   }
 }
 
-async function loadExport(format: "schema" | "openapi") {
+async function loadExport(format: "schema" | "description" | "openapi") {
   preview.value = format;
   exported.value = "";
-  if (format === "schema" || selectedId.value === null) return;
+  if (format !== "openapi" || selectedId.value === null) return;
   const id = selectedId.value;
   try {
     const response = await fetch(`/api/tools/${id}/export?format=${format}`);
@@ -1067,7 +1049,7 @@ function downloadExport() {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `${editor.value?.name || "tool"}-${preview.value}.json`;
+  a.download = `${editor.value?.name || "tool"}-${preview.value}.${preview.value === "description" ? "txt" : "json"}`;
   a.click();
   URL.revokeObjectURL(url);
 }
@@ -1758,7 +1740,11 @@ onUnmounted(() => {
                         <div v-if="q.datasourceType" class="grafana-query-options">
                           <label v-if="queryModeOptions(q.datasourceType).length">
                             查询模式
-                            <select v-model="q.queryMode" :aria-label="`查询 ${q.refId || qIndex + 1} 模式`">
+                            <select
+                              v-model="q.queryMode"
+                              :aria-label="`查询 ${q.refId || qIndex + 1} 模式`"
+                              @change="clearQueryTypeSpecificFields(q)"
+                            >
                               <option
                                 v-for="opt in queryModeOptions(q.datasourceType)"
                                 :key="opt.value"
@@ -1788,7 +1774,7 @@ onUnmounted(() => {
                             />
                           </label>
                           <label
-                            v-if="['prometheus', 'loki', 'victorialogs'].includes(grafanaDatasourceFamily(q.datasourceType)) || esAggregation(q)"
+                            v-if="queryOptionEnabled(q, 'interval') || esAggregation(q)"
                           >
                             {{ esAggregation(q) ? "时间分桶间隔（选填）" : "步长 / Interval（选填）" }}
                             <input
@@ -1797,7 +1783,7 @@ onUnmounted(() => {
                               placeholder="如 1m、30s"
                             />
                           </label>
-                          <label v-if="grafanaDatasourceFamily(q.datasourceType) === 'prometheus'">
+                          <label v-if="queryOptionEnabled(q, 'maxDataPoints')">
                             最大点数（选填）
                             <input
                               v-model.number="q.maxDataPoints"
@@ -1808,7 +1794,7 @@ onUnmounted(() => {
                             />
                           </label>
                           <label
-                            v-if="['loki', 'victorialogs', 'elasticsearch'].includes(grafanaDatasourceFamily(q.datasourceType)) && !esAggregation(q)"
+                            v-if="queryOptionEnabled(q, 'maxLines') && !esAggregation(q)"
                           >
                             最大返回条数（选填）
                             <input
@@ -1819,7 +1805,7 @@ onUnmounted(() => {
                               placeholder="默认 100"
                             />
                           </label>
-                          <label v-if="grafanaDatasourceFamily(q.datasourceType) === 'elasticsearch'">
+                          <label v-if="queryOptionEnabled(q, 'timeField')">
                             时间字段（选填）
                             <input
                               v-model.trim="q.timeField"
@@ -1845,7 +1831,7 @@ onUnmounted(() => {
                         </label>
 
                         <details
-                          v-if="q.dataType === 'metrics'"
+                          v-if="q.dataType === 'metrics' && q.queryMode !== 'instant'"
                           class="metrics-analysis-box"
                           :open="q.maxPoints !== undefined || q.includeSeries || q.changePointRatio !== undefined || q.maxChangePoints !== undefined"
                         >
@@ -2423,6 +2409,11 @@ onUnmounted(() => {
                 >
                   输入结构</button
                 ><button
+                  :class="{ selected: preview === 'description' }"
+                  @click="loadExport('description')"
+                >
+                  工具描述</button
+                ><button
                   v-if="!isGrafanaEditor"
                   :disabled="selectedId === null || dirty"
                   :class="{ selected: preview === 'openapi' }"
@@ -2434,10 +2425,10 @@ onUnmounted(() => {
                 previewText || "正在生成配置…"
               }}</pre>
               <div v-if="!sharedTool" class="preview-footer">
-                <span v-if="preview !== 'schema'">导出文件可能包含固定值。</span>
+                <span v-if="preview === 'openapi'">导出文件可能包含固定值。</span>
                 <button
                   class="text-button"
-                  :disabled="!previewText || (dirty && preview !== 'schema')"
+                  :disabled="!previewText || (dirty && preview === 'openapi')"
                   @click="downloadExport"
                 >
                   下载配置

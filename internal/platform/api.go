@@ -52,6 +52,7 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("GET /api/approvals", a.requireUser(a.approvals))
 	mux.HandleFunc("GET /api/approvals/{id}", a.requireUser(a.approval))
 	mux.HandleFunc("POST /api/approvals/{id}/decision", a.requireUser(a.decide))
+	mux.HandleFunc("GET /api/grafana/datasource-types", a.requireUser(a.grafanaDatasourceTypes))
 	mux.HandleFunc("GET /api/grafana/connections", a.requireUser(a.grafanaConnections))
 	mux.HandleFunc("POST /api/grafana/connections", a.requireUser(a.grafanaConnections))
 	mux.HandleFunc("PUT /api/grafana/connections/{id}", a.requireUser(a.grafanaConnection))
