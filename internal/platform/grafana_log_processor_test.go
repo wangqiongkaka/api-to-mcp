@@ -184,6 +184,7 @@ func TestFormatGrafanaResponseAppliesLogProcessorsOnlyToLogs(t *testing.T) {
 		{RefID: "A", DatasourceType: "prometheus", DataType: "metrics"},
 		{
 			RefID:          "B",
+			Description:    "OOM 错误日志",
 			DatasourceType: "victoriametrics-logs-datasource",
 			DataType:       "logs",
 			LogProcessors: []LogProcessor{
@@ -201,6 +202,9 @@ func TestFormatGrafanaResponseAppliesLogProcessorsOnlyToLogs(t *testing.T) {
 		t.Fatal(err)
 	}
 	results := parsed["results"].(map[string]any)
+	if results["B"].(map[string]any)["description"] != "OOM 错误日志" {
+		t.Fatalf("结果应带出查询说明：%#v", results["B"])
+	}
 	bRows := results["B"].(map[string]any)["frames"].([]any)[0].(map[string]any)["rows"].([]any)
 	row0 := bRows[0].(map[string]any)
 	if row0["level"] != "error" || row0["msg"] != "oom" || len(row0) != 3 {

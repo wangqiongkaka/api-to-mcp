@@ -64,7 +64,7 @@ func (q GrafanaQuery) resolvedMetricsParams() (maxPoints int, changePointRatio f
 }
 
 func validateMetricsAnalysisConfig(refID string, q GrafanaQuery) error {
-	hasConfig := q.MaxPoints != 0 || q.ChangePointRatio != nil || q.MaxChangePoints != nil
+	hasConfig := q.MaxPoints != 0 || q.IncludeSeries || q.ChangePointRatio != nil || q.MaxChangePoints != nil
 	if !hasConfig {
 		return nil
 	}
@@ -237,6 +237,10 @@ func buildTimeSeriesItems(frame grafanaFrame, notices []string, q GrafanaQuery) 
 		}
 
 		item := analyzeTimeSeries(name, labels, notices, points, maxPoints, ratio, maxCP)
+		if !q.IncludeSeries {
+			// 默认只给 stats/changePoints：序列占结果体积的绝大部分，需要看走势时再按查询开启。
+			item.Series, item.SampledPoints = nil, nil
+		}
 		items = append(items, item)
 	}
 	return items, true

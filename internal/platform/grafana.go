@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const grafanaSchema = `
@@ -39,6 +40,7 @@ type GrafanaConfig struct {
 
 type GrafanaQuery struct {
 	RefID            string         `json:"refId"`
+	Description      string         `json:"description,omitempty"`
 	DatasourceUID    string         `json:"datasourceUid"`
 	DatasourceType   string         `json:"datasourceType"`
 	DatasourceName   string         `json:"datasourceName,omitempty"`
@@ -50,6 +52,7 @@ type GrafanaQuery struct {
 	MaxLines         int            `json:"maxLines,omitempty"`
 	TimeField        string         `json:"timeField,omitempty"`
 	MaxPoints        int            `json:"maxPoints,omitempty"`
+	IncludeSeries    bool           `json:"includeSeries,omitempty"`
 	ChangePointRatio *float64       `json:"changePointRatio,omitempty"`
 	MaxChangePoints  *int           `json:"maxChangePoints,omitempty"`
 	LogProcessors    []LogProcessor `json:"logProcessors,omitempty"`
@@ -661,6 +664,9 @@ func (d Definition) validateGrafana() error {
 		if strings.TrimSpace(q.DatasourceUID) == "" || strings.TrimSpace(q.DatasourceType) == "" {
 			return fmt.Errorf("查询 %s 请选择有效的数据源", refID)
 		}
+		if utf8.RuneCountInString(q.Description) > 200 {
+			return fmt.Errorf("查询 %s 的说明不能超过 200 个字符", refID)
+		}
 		if dt := strings.ToLower(strings.TrimSpace(q.DataType)); dt != "" && dt != "metrics" && dt != "logs" {
 			return fmt.Errorf("查询 %s 的数据类型仅支持 metrics 或 logs", refID)
 		}
@@ -1100,10 +1106,11 @@ type formattedGrafanaResponse struct {
 }
 
 type formattedGrafanaEntry struct {
-	DataType string                 `json:"dataType,omitempty"`
-	Status   int                    `json:"status,omitempty"`
-	Error    string                 `json:"error,omitempty"`
-	Frames   []formattedGrafanaItem `json:"frames"`
+	Description string                 `json:"description,omitempty"`
+	DataType    string                 `json:"dataType,omitempty"`
+	Status      int                    `json:"status,omitempty"`
+	Error       string                 `json:"error,omitempty"`
+	Frames      []formattedGrafanaItem `json:"frames"`
 }
 
 type formattedGrafanaItem struct {
@@ -1161,15 +1168,16 @@ func formatGrafanaResponse(from, to string, queries []GrafanaQuery, raw []byte) 
 		if !found {
 			q, found = queryByRefLower[strings.ToLower(refID)]
 		}
-		dt := ""
+		dt, desc := "", ""
 		if found {
-			dt = q.resolvedDataType()
+			dt, desc = q.resolvedDataType(), q.Description
 		}
 		entry := formattedGrafanaEntry{
-			DataType: dt,
-			Status:   res.Status,
-			Error:    res.Error,
-			Frames:   make([]formattedGrafanaItem, 0, len(res.Frames)),
+			Description: desc,
+			DataType:    dt,
+			Status:      res.Status,
+			Error:       res.Error,
+			Frames:      make([]formattedGrafanaItem, 0, len(res.Frames)),
 		}
 		for _, frame := range res.Frames {
 			var notices []string

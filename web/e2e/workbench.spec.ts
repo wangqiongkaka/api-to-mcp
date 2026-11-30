@@ -552,6 +552,7 @@ test("管理员配置 Grafana 连接并创建多条查询工具与调试发布",
 
   await page.getByLabel("查询 A 语句").fill('up{instance=~"{{host_ip}}.*"}');
   await page.getByText("时序降采样与突变点参数").click();
+  await page.getByLabel("查询 A 返回降采样序列").check();
   await page.getByLabel("查询 A LTTB 目标点数").fill("60");
   await page.getByLabel("查询 A 突变阈值比例").fill("0.3");
   await page.getByLabel("查询 A 最多突变点数").fill("3");

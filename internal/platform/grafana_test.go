@@ -145,6 +145,7 @@ func TestGrafanaDefinitionValidateAndSchema(t *testing.T) {
 		{"空占位符", func(d *Definition) { d.Grafana.Queries[0].Expr = `up{instance="{{}}"}` }},
 		{"RefID 重复", func(d *Definition) { d.Grafana.Queries[1].RefID = "a" }},
 		{"数组参数不支持", func(d *Definition) { d.Parameters[0].Type = "array" }},
+		{"说明超长", func(d *Definition) { d.Grafana.Queries[0].Description = strings.Repeat("说", 201) }},
 		{"非法 dataType", func(d *Definition) { d.Grafana.Queries[0].DataType = "traces" }},
 		{"不支持调用审批", func(d *Definition) { d.Approval = &ApprovalRule{Approver: "self"} }},
 	}
@@ -313,8 +314,16 @@ func TestFormatGrafanaResponseAndOutputMapping(t *testing.T) {
 		}
 	}`)
 	queries := []GrafanaQuery{
-		{RefID: "A", DatasourceType: "prometheus"},
+		{RefID: "A", DatasourceType: "prometheus", IncludeSeries: true},
 		{RefID: "B", DatasourceType: "grafana-clickhouse-datasource", DataType: "logs"},
+	}
+	// 默认不返回序列，只保留全量统计与突变点
+	defaultOut, err := formatGrafanaResponse("now-1h", "now", []GrafanaQuery{{RefID: "A", DatasourceType: "prometheus"}}, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := string(defaultOut); strings.Contains(out, `"series"`) || strings.Contains(out, `"sampledPoints"`) || !strings.Contains(out, `"stats"`) || !strings.Contains(out, `"changePoints"`) {
+		t.Fatalf("未开启 includeSeries 时应只返回 stats/changePoints：%s", defaultOut)
 	}
 	formatted, err := formatGrafanaResponse("now-1h", "now", queries, raw)
 	if err != nil {

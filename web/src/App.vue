@@ -486,6 +486,7 @@ function clearQueryTypeSpecificFields(q: GrafanaQuery) {
   if (q.dataType !== "logs") q.logProcessors = undefined;
   if (q.dataType !== "metrics") {
     q.maxPoints = undefined;
+    q.includeSeries = undefined;
     q.changePointRatio = undefined;
     q.maxChangePoints = undefined;
   }
@@ -510,7 +511,8 @@ function metricsAnalysisSummary(q: GrafanaQuery) {
   const ratio = q.changePointRatio ?? 0.3;
   const maxCP = q.maxChangePoints ?? 5;
   const custom = q.maxPoints !== undefined || q.changePointRatio !== undefined || q.maxChangePoints !== undefined;
-  return `${custom ? "已自定义" : "默认"}：LTTB ${pts} 点 · 突变阈值 ${ratio} · 最多 ${maxCP} 个`;
+  const series = q.includeSeries ? `返回序列 LTTB ${pts} 点` : "不返回序列";
+  return `${custom || q.includeSeries ? "已自定义" : "默认"}：${series} · 突变阈值 ${ratio} · 最多 ${maxCP} 个`;
 }
 
 function selectQueryDatasource(q: GrafanaQuery, uid: string) {
@@ -1743,6 +1745,16 @@ onUnmounted(() => {
                           >×</button>
                         </div>
 
+                        <label>
+                          查询说明（选填）
+                          <input
+                            v-model.trim="q.description"
+                            maxlength="200"
+                            :aria-label="`查询 ${q.refId || qIndex + 1} 说明`"
+                            placeholder="说明这条查询返回什么，如：按 mode 拆分的 CPU 使用率（%）"
+                          />
+                        </label>
+
                         <div v-if="q.datasourceType" class="grafana-query-options">
                           <label v-if="queryModeOptions(q.datasourceType).length">
                             查询模式
@@ -1835,13 +1847,21 @@ onUnmounted(() => {
                         <details
                           v-if="q.dataType === 'metrics'"
                           class="metrics-analysis-box"
-                          :open="q.maxPoints !== undefined || q.changePointRatio !== undefined || q.maxChangePoints !== undefined"
+                          :open="q.maxPoints !== undefined || q.includeSeries || q.changePointRatio !== undefined || q.maxChangePoints !== undefined"
                         >
                           <summary>
                             <span>时序降采样与突变点参数</span>
                             <span class="metrics-analysis-meta">{{ metricsAnalysisSummary(q) }}</span>
                           </summary>
                           <div class="metrics-analysis-body">
+                            <label class="check-label">
+                              <input
+                                v-model="q.includeSeries"
+                                type="checkbox"
+                                :aria-label="`查询 ${q.refId || qIndex + 1} 返回降采样序列`"
+                              />
+                              返回降采样序列（series）
+                            </label>
                             <div class="grafana-query-options">
                               <label>
                                 LTTB 目标点数（maxPoints）
@@ -1853,6 +1873,7 @@ onUnmounted(() => {
                                   step="1"
                                   :aria-label="`查询 ${q.refId || qIndex + 1} LTTB 目标点数`"
                                   placeholder="默认 240"
+                                  :disabled="!q.includeSeries"
                                   @input="setOptionalQueryNumber(q, 'maxPoints', ($event.target as HTMLInputElement).value)"
                                 />
                               </label>
@@ -1884,7 +1905,7 @@ onUnmounted(() => {
                               </label>
                             </div>
                             <p class="field-help">
-                              全量原始数据上自动计算 stats 与突变点（changePoints），LTTB 降采样仅用于紧凑输出 series（东八区时间）。
+                              全量原始数据上自动计算 stats 与突变点（changePoints）。序列体积大，默认不返回；需要让 AI 看走势、缓慢爬升或对齐多个指标的时间时再开启，开启后按 LTTB 降采样输出 series（东八区时间）。
                             </p>
                           </div>
                         </details>

@@ -71,6 +71,7 @@ func (d *Definition) normalize() {
 			for i := range d.Grafana.Queries {
 				q := &d.Grafana.Queries[i]
 				q.RefID = strings.TrimSpace(q.RefID)
+				q.Description = strings.TrimSpace(q.Description)
 				q.DatasourceUID = strings.TrimSpace(q.DatasourceUID)
 				q.DatasourceType = strings.TrimSpace(q.DatasourceType)
 				q.DatasourceName = strings.TrimSpace(q.DatasourceName)

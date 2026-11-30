@@ -43,6 +43,7 @@ export interface LogProcessor {
 
 export interface GrafanaQuery {
   refId: string;
+  description?: string;
   datasourceUid: string;
   datasourceType: string;
   datasourceName?: string;
@@ -54,6 +55,7 @@ export interface GrafanaQuery {
   maxLines?: number;
   timeField?: string;
   maxPoints?: number;
+  includeSeries?: boolean;
   changePointRatio?: number;
   maxChangePoints?: number;
   logProcessors?: LogProcessor[];
