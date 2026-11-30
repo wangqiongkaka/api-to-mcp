@@ -80,6 +80,8 @@ export interface GrafanaConfig {
   defaultFrom?: string;
   toRequired: boolean;
   defaultTo?: string;
+  maxResultKiB?: number;
+  maxRawMiB?: number;
   queries: GrafanaQuery[];
 }
 
@@ -170,6 +172,7 @@ export interface CallResult {
   contentType: string;
   durationMs: number;
   outputMapped?: boolean;
+  hint?: string;
 }
 
 export interface GrafanaQueryMode {
@@ -320,6 +323,8 @@ export function definitionOf(d: Definition): Definition {
           defaultFrom: d.grafana?.defaultFrom ?? (d.grafana?.fromRequired ? "" : "now-1h"),
           toRequired: d.grafana?.toRequired ?? false,
           defaultTo: d.grafana?.defaultTo ?? (d.grafana?.toRequired ? "" : "now"),
+          maxResultKiB: optionalNumber(d.grafana?.maxResultKiB),
+          maxRawMiB: optionalNumber(d.grafana?.maxRawMiB),
           queries: d.grafana?.queries?.length
             ? d.grafana.queries.map((q) => {
                 const resolvedType =

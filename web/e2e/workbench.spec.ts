@@ -566,6 +566,8 @@ test("管理员配置 Grafana 连接并创建多条查询工具与调试发布",
   await page.getByLabel("查询 2 数据源").selectOption("vmlogs-main");
   await expect(page.getByLabel("查询 B 数据类型")).toHaveValue("logs");
   await page.getByLabel("查询 B 语句").fill('host:"{{host_ip}}" [[AND env:"{{env}}"]]');
+  // 模拟上游每次返回 1 条日志，上限设为 1 以触发条数截断提示
+  await page.getByLabel("最大返回条数（选填）").fill("1");
   await page.getByRole("button", { name: "从占位符生成参数" }).click();
 
   await expect(page.getByLabel("参数 1 名称")).toHaveValue("host_ip");
@@ -588,6 +590,10 @@ test("管理员配置 Grafana 连接并创建多条查询工具与调试发布",
   await expect(page.locator(".schema-preview")).toContainText("结果按查询标识分组：A：主机在线状态");
   await expect(page.locator(".schema-preview")).toContainText(`"name": "${toolName}"`);
   await expect(page.locator(".schema-preview")).toContainText('"inputSchema": {');
+  // 数字框填写后又清空，保存时应按未填写处理，而不是提交空字符串
+  const maxResult = page.getByLabel("结果大小上限（KiB，选填）");
+  await maxResult.fill("64");
+  await maxResult.fill("");
 
   await page.getByRole("button", { name: "保存草稿" }).click();
   await expect(page.getByRole("button", { name: "发送请求" })).toBeEnabled();
@@ -603,6 +609,8 @@ test("管理员配置 Grafana 连接并创建多条查询工具与调试发布",
   await expect(page.locator(".call-result pre").first()).toContainText('"sampledPoints": 60');
   await expect(page.locator(".call-result pre").first()).toContainText('"toTime": "2026-05-21T08:00:00+08:00"');
   await expect(page.getByText("Grafana 原始响应")).toBeVisible();
+  await expect(page.locator(".call-hint")).toHaveText(/^查询 B：结果条数已达上限，请缩小时间范围/);
+  await page.locator(".call-result").screenshot({ path: testInfo.outputPath("grafana-call-hint.png") });
 
   // 在「输出字段」选定日志字段，自动带入调试样例，通过划选生成正则 -> JSON 展开 -> 拆数组 -> 保留字段，预览自定义结果
   await page.getByRole("button", { name: "＋ 添加输出字段" }).click();
@@ -696,6 +704,8 @@ test("管理员配置 Grafana 连接并创建多条查询工具与调试发布",
   expect(custom.patterns[0]).toMatchObject({ count: 1, totalRows: 1 });
   expect(custom.patterns[0].values[0]).toMatchObject({ name: "<IP>", top: [{ value: "10.20.30.40", count: 1 }] });
 
+  await maxResult.fill("256");
+  await page.getByLabel("原始响应上限（MiB，选填）").fill("4");
   await page.getByRole("button", { name: "保存草稿" }).click();
   await expect(page.getByRole("button", { name: "发布工具", exact: true })).toBeEnabled();
   await page.screenshot({ path: testInfo.outputPath("grafana-editor-desktop.png"), fullPage: true });
@@ -715,5 +725,8 @@ test("管理员配置 Grafana 连接并创建多条查询工具与调试发布",
   await expect(toolRow).toContainText("METRICS");
   await expect(toolRow).toContainText("LOGS");
   await page.screenshot({ path: testInfo.outputPath("grafana-library-desktop.png"), fullPage: true });
+  await toolRow.getByRole("button", { name: "配置", exact: true }).click();
+  await expect(page.getByLabel("结果大小上限（KiB，选填）")).toHaveValue("256");
+  await expect(page.getByLabel("原始响应上限（MiB，选填）")).toHaveValue("4");
   expect(consoleErrors).toEqual([]);
 });

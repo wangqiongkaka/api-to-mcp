@@ -308,6 +308,10 @@ fieldset:disabled textarea {
   border: 1px solid #f0d9b5;
   color: #a15a12;
 }
+.call-hint {
+  margin: 12px 0;
+  white-space: pre-line;
+}
 .log-processor-preview .alert {
   margin-bottom: 0;
 }

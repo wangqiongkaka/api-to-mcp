@@ -61,7 +61,7 @@ func TestMetricsFullDayDropLTTBAndChangePoints(t *testing.T) {
 
 	out, err := formatGrafanaResponse("2026-05-21T00:00:00+08:00", "2026-05-21T23:59:00+08:00", []GrafanaQuery{
 		{RefID: "A", DatasourceType: "prometheus", DataType: "metrics", IncludeSeries: true},
-	}, raw)
+	}, 0, raw)
 	if err != nil {
 		t.Fatalf("格式化全天指标失败：%v", err)
 	}
@@ -200,7 +200,7 @@ func TestMetricsCustomParamsAndEdgeCases(t *testing.T) {
 		{RefID: "M", DatasourceType: "prometheus", DataType: "metrics", IncludeSeries: true, MaxPoints: 2, ChangePointRatio: floatPtr(0.5), MaxChangePoints: intPtr(1)},
 		{RefID: "T", DatasourceType: "grafana-clickhouse-datasource", DataType: "metrics"},
 	}
-	out, err := formatGrafanaResponse("now-1h", "now", queries, raw)
+	out, err := formatGrafanaResponse("now-1h", "now", queries, 0, raw)
 	if err != nil {
 		t.Fatalf("多列与表格帧格式化失败：%v", err)
 	}
@@ -302,7 +302,7 @@ func TestFormatGrafanaInstantMetricsReturnsRawRows(t *testing.T) {
 		"data":{"values":[[1700000000000],[12.5]]}
 	}]}}}`)
 	q := GrafanaQuery{RefID: "A", DatasourceType: "prometheus", DataType: "metrics", QueryMode: "instant", IncludeSeries: true}
-	out, err := formatGrafanaResponse("now-5m", "now", []GrafanaQuery{q}, raw)
+	out, err := formatGrafanaResponse("now-5m", "now", []GrafanaQuery{q}, 0, raw)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -318,14 +318,14 @@ func TestFormatGrafanaResponseAndOutputMapping(t *testing.T) {
 		{RefID: "B", DatasourceType: "grafana-clickhouse-datasource", DataType: "logs"},
 	}
 	// 默认不返回序列，只保留全量统计与突变点
-	defaultOut, err := formatGrafanaResponse("now-1h", "now", []GrafanaQuery{{RefID: "A", DatasourceType: "prometheus"}}, raw)
+	defaultOut, err := formatGrafanaResponse("now-1h", "now", []GrafanaQuery{{RefID: "A", DatasourceType: "prometheus"}}, 0, raw)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if out := string(defaultOut); strings.Contains(out, `"series"`) || strings.Contains(out, `"sampledPoints"`) || !strings.Contains(out, `"stats"`) || !strings.Contains(out, `"changePoints"`) {
 		t.Fatalf("未开启 includeSeries 时应只返回 stats/changePoints：%s", defaultOut)
 	}
-	formatted, err := formatGrafanaResponse("now-1h", "now", queries, raw)
+	formatted, err := formatGrafanaResponse("now-1h", "now", queries, 0, raw)
 	if err != nil {
 		t.Fatalf("整理 DataFrame 失败：%v", err)
 	}
@@ -526,5 +526,109 @@ func TestMCPDescriptionIncludesQueryNotes(t *testing.T) {
 	plain := Definition{Kind: "http", Description: "查询订单", Approval: &ApprovalRule{Approver: "self"}}
 	if got := plain.mcpDescription(); !strings.HasPrefix(got, "查询订单\n\n调用需审批") {
 		t.Fatalf("开启审批的 HTTP 接口应附加审批说明：%s", got)
+	}
+}
+
+func TestFormatGrafanaResponseTruncation(t *testing.T) {
+	logFrame := func(n int, line string) map[string]any {
+		times, lines := make([]any, n), make([]any, n)
+		for i := range n {
+			times[i], lines[i] = 1700000000000+i, line
+		}
+		return map[string]any{
+			"schema": map[string]any{"fields": []map[string]any{{"name": "Time", "type": "time"}, {"name": "Line", "type": "string"}}},
+			"data":   map[string]any{"values": []any{times, lines}},
+		}
+	}
+	type entry struct {
+		Truncated bool   `json:"truncated"`
+		Hint      string `json:"hint"`
+		Frames    []struct {
+			RowCount int              `json:"rowCount"`
+			Rows     []map[string]any `json:"rows"`
+		} `json:"frames"`
+	}
+	run := func(maxKiB int, queries []GrafanaQuery, frames map[string]map[string]any) (map[string]entry, int) {
+		t.Helper()
+		results := map[string]any{}
+		for ref, f := range frames {
+			results[ref] = map[string]any{"status": 200, "frames": []any{f}}
+		}
+		raw, _ := json.Marshal(map[string]any{"results": results})
+		out, err := formatGrafanaResponse("now-1h", "now", queries, maxKiB, raw)
+		if err != nil {
+			t.Fatalf("格式化失败：%v", err)
+		}
+		var parsed struct {
+			Results map[string]entry `json:"results"`
+		}
+		if err := json.Unmarshal(out, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		return parsed.Results, len(out)
+	}
+
+	// 条数：A 达到 maxLines 被标记，B 未达到；ES 聚合与指标查询不参与条数判断。
+	res, _ := run(0, []GrafanaQuery{
+		{RefID: "A", DatasourceType: "loki", MaxLines: 3},
+		{RefID: "B", DatasourceType: "loki", MaxLines: 5},
+		{RefID: "C", DatasourceType: "elasticsearch", QueryMode: "count"},
+	}, map[string]map[string]any{"A": logFrame(3, "x"), "B": logFrame(3, "x"), "C": logFrame(100, "x")})
+	if !res["A"].Truncated || res["A"].Hint != "结果条数已达上限"+grafanaTruncateAdvice {
+		t.Fatalf("A 应提示条数截断：%#v", res["A"])
+	}
+	if res["B"].Truncated || res["C"].Truncated {
+		t.Fatalf("B、C 不应被标记截断：%#v %#v", res["B"], res["C"])
+	}
+
+	// 大小：超过 1 KiB 时按比例裁掉末尾的行，rowCount 与实际行数一致。
+	long := strings.Repeat("y", 100)
+	res, size := run(1, []GrafanaQuery{
+		{RefID: "A", DatasourceType: "loki", MaxLines: 20},
+		{RefID: "B", DatasourceType: "victoriametrics-logs-datasource", MaxLines: 50},
+	}, map[string]map[string]any{"A": logFrame(20, long), "B": logFrame(20, long)})
+	rowBytes := 0
+	for _, e := range res {
+		b, _ := json.Marshal(e.Frames[0].Rows)
+		rowBytes += len(b)
+	}
+	if rowBytes > 1024 || size < rowBytes {
+		t.Fatalf("行数据应不超过 1 KiB，实际 %d 字节", rowBytes)
+	}
+	for ref, want := range map[string]string{"A": "结果条数和大小均已达上限", "B": "结果大小已达上限"} {
+		e := res[ref]
+		f := e.Frames[0]
+		if !e.Truncated || e.Hint != want+grafanaTruncateAdvice || f.RowCount != len(f.Rows) || len(f.Rows) >= 20 {
+			t.Fatalf("%s 大小截断结果不符：%#v", ref, e)
+		}
+		if len(f.Rows) == 0 || f.Rows[0]["Time"] != "2023-11-14T22:13:20Z" {
+			t.Fatalf("%s 应保留开头的行：%#v", ref, f.Rows)
+		}
+	}
+
+	// 时序帧不计入大小上限：只有指标时即使超过上限也原样返回，不报错、不标记。
+	points := make([]any, 500)
+	values := make([]any, 500)
+	for i := range points {
+		points[i], values[i] = 1700000000000+i*60000, float64(i%7)
+	}
+	metric := map[string]any{
+		"schema": map[string]any{"fields": []map[string]any{{"name": "Time", "type": "time"}, {"name": "Value", "type": "number"}}},
+		"data":   map[string]any{"values": []any{points, values}},
+	}
+	res, size = run(1, []GrafanaQuery{{RefID: "M", DatasourceType: "prometheus", DataType: "metrics", IncludeSeries: true}},
+		map[string]map[string]any{"M": metric})
+	if size <= 1024 || res["M"].Truncated {
+		t.Fatalf("指标结果应原样返回：%d 字节 %#v", size, res["M"])
+	}
+}
+
+func TestGrafanaHints(t *testing.T) {
+	got := grafanaHints([]byte(`{"results":{"B":{"hint":"结果大小已达上限"},"A":{"hint":"结果条数已达上限"},"C":{}}}`))
+	if got != "查询 A：结果条数已达上限\n查询 B：结果大小已达上限" {
+		t.Fatalf("截断提示汇总不符：%q", got)
+	}
+	if grafanaHints([]byte(`{"results":{"A":{}}}`)) != "" {
+		t.Fatal("没有截断时不应返回提示")
 	}
 }

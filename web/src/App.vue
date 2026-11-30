@@ -922,7 +922,8 @@ async function save() {
       selectedId.value === null ? "/tools" : `/tools/${selectedId.value}`,
       {
         method: selectedId.value === null ? "POST" : "PUT",
-        body: JSON.stringify(editor.value),
+        // 经 definitionOf 规范化：清空的数字输入框（值为 ""）转为未填写，避免后端严格解码失败。
+        body: JSON.stringify(definitionOf(editor.value)),
       },
     );
     await refreshTools();
@@ -1675,6 +1676,34 @@ onUnmounted(() => {
                           :placeholder="editor.grafana.toRequired ? '调用时由客户端必填' : '默认结束时间，如 now'"
                         />
                       </div>
+                      <div class="grafana-time-item">
+                        <div class="group-title">
+                          <label for="grafana-max-result">结果大小上限（KiB，选填）</label>
+                          <HelpHint label="结果大小上限说明" text="整理后返回给客户端的结果超过该大小时，按比例裁掉各查询末尾的行，并提示缩小时间范围或改用聚合查询。日志条数达到最大返回条数时也会给出提示。" />
+                        </div>
+                        <input
+                          id="grafana-max-result"
+                          v-model.number="editor.grafana.maxResultKiB"
+                          type="number"
+                          min="0"
+                          max="2048"
+                          placeholder="默认 128"
+                        />
+                      </div>
+                      <div class="grafana-time-item">
+                        <div class="group-title">
+                          <label for="grafana-max-raw">原始响应上限（MiB，选填）</label>
+                          <HelpHint label="原始响应上限说明" text="Grafana 返回的原始数据超过该大小时，本次调用直接失败，并提示缩小时间范围、增加过滤条件或改用聚合查询。调大可容纳更多原始数据，但会占用更多服务内存。" />
+                        </div>
+                        <input
+                          id="grafana-max-raw"
+                          v-model.number="editor.grafana.maxRawMiB"
+                          type="number"
+                          min="0"
+                          max="16"
+                          placeholder="默认 2"
+                        />
+                      </div>
                     </div>
                   </template>
                 </div>
@@ -2409,6 +2438,7 @@ onUnmounted(() => {
                     ><span>{{ result.durationMs }} ms</span
                     ><span>{{ result.contentType || "无内容类型" }}</span>
                   </div>
+                  <div v-if="result.hint" class="alert warning call-hint" role="status">{{ result.hint }}</div>
                   <details open>
                     <summary>{{ sharedTool ? "调用结果" : isGrafanaEditor && result.rawBody ? "查询结果（已整理）" : "原始响应" }}</summary>
                     <pre>{{ formattedBody(result.body) }}</pre>

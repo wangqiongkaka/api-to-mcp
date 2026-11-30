@@ -21,6 +21,8 @@ type CallResult struct {
 	ContentType  string `json:"contentType"`
 	DurationMS   int64  `json:"durationMs"`
 	OutputMapped bool   `json:"outputMapped,omitempty"`
+	// Hint 汇总 Grafana 各查询的截断提示：调试页置顶显示；输出字段映射会丢掉结果里的 hint，MCP 调用时另附一段文本。
+	Hint string `json:"hint,omitempty"`
 }
 
 // prepare 构造上游请求并确认目标源地址已获准访问。
@@ -79,11 +81,18 @@ func (a *App) executeWithRaw(ctx context.Context, d Definition, args map[string]
 		return result, fmt.Errorf("上游请求失败，请检查服务地址及网络连通性")
 	}
 	defer response.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
+	limit := maxResponseBytes
+	if d.isGrafana() && d.Grafana != nil && d.Grafana.MaxRawMiB > 0 {
+		limit = d.Grafana.MaxRawMiB << 20
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, int64(limit)+1))
 	if err != nil {
 		return result, fmt.Errorf("读取上游响应失败")
 	}
-	if len(data) > maxResponseBytes {
+	if len(data) > limit {
+		if d.isGrafana() {
+			return result, fmt.Errorf("Grafana 响应超过 %d MiB 上限，请缩小时间范围、增加过滤条件、调小最大返回条数，或改用聚合查询统计总量", limit>>20)
+		}
 		return result, fmt.Errorf("上游响应超过 2 MiB 限制")
 	}
 	result = CallResult{StatusCode: response.StatusCode, ContentType: response.Header.Get("Content-Type"), DurationMS: time.Since(start).Milliseconds()}
@@ -92,13 +101,15 @@ func (a *App) executeWithRaw(ctx context.Context, d Definition, args map[string]
 			result.RawBody = string(data)
 		}
 		var queries []GrafanaQuery
+		maxResultKiB := 0
 		if d.Grafana != nil {
-			queries = d.Grafana.Queries
+			queries, maxResultKiB = d.Grafana.Queries, d.Grafana.MaxResultKiB
 		}
-		formatted, err := formatGrafanaResponse(resolvedFrom, resolvedTo, queries, data)
+		formatted, err := formatGrafanaResponse(resolvedFrom, resolvedTo, queries, maxResultKiB, data)
 		if err != nil {
 			return result, fmt.Errorf("解析 Grafana 响应失败")
 		}
+		result.Hint = grafanaHints(formatted)
 		data = formatted
 		result.ContentType = "application/json"
 	}
@@ -158,7 +169,11 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 				return toolError(err.Error()), nil
 			}
 			if result.OutputMapped {
-				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: result.Body}}, StructuredContent: json.RawMessage(result.Body)}, nil
+				content := []mcp.Content{&mcp.TextContent{Text: result.Body}}
+				if result.Hint != "" {
+					content = append(content, &mcp.TextContent{Text: result.Hint})
+				}
+				return &mcp.CallToolResult{Content: content, StructuredContent: json.RawMessage(result.Body)}, nil
 			}
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf("HTTP %d\n%s", result.StatusCode, result.Body)}}, StructuredContent: result, IsError: result.StatusCode < 200 || result.StatusCode >= 300}, nil
 		})

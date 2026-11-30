@@ -27,7 +27,7 @@ var lokiDatasource = grafanaDatasourceSpec{
 		}
 		maxLines := q.MaxLines
 		if maxLines <= 0 {
-			maxLines = 100
+			maxLines = grafanaDefaultMaxLines
 		}
 		item["expr"] = expr
 		item["queryType"] = mode

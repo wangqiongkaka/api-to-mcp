@@ -193,7 +193,7 @@ func TestFormatGrafanaResponseAppliesLogProcessorsOnlyToLogs(t *testing.T) {
 			},
 		},
 	}
-	out, err := formatGrafanaResponse("now-15m", "now", queries, raw)
+	out, err := formatGrafanaResponse("now-15m", "now", queries, 0, raw)
 	if err != nil {
 		t.Fatalf("格式化失败：%v", err)
 	}

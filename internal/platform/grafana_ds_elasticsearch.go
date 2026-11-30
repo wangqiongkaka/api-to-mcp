@@ -97,7 +97,7 @@ func elasticsearchPayload(item map[string]any, q GrafanaQuery, expr string, grou
 	}
 	size := q.MaxLines
 	if size <= 0 {
-		size = 100
+		size = grafanaDefaultMaxLines
 	}
 	item["query"] = expr
 	item["metrics"] = []map[string]any{

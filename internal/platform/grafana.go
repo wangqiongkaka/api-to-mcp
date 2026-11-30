@@ -29,12 +29,16 @@ CREATE TABLE IF NOT EXISTS grafana_connections (
 `
 
 type GrafanaConfig struct {
-	ConnectionID int64          `json:"connectionId"`
-	FromRequired bool           `json:"fromRequired"`
-	DefaultFrom  string         `json:"defaultFrom,omitempty"`
-	ToRequired   bool           `json:"toRequired"`
-	DefaultTo    string         `json:"defaultTo,omitempty"`
-	Queries      []GrafanaQuery `json:"queries"`
+	ConnectionID int64  `json:"connectionId"`
+	FromRequired bool   `json:"fromRequired"`
+	DefaultFrom  string `json:"defaultFrom,omitempty"`
+	ToRequired   bool   `json:"toRequired"`
+	DefaultTo    string `json:"defaultTo,omitempty"`
+	// MaxResultKiB 为结果中行数据的大小上限，0 表示默认 128 KiB；超过时按比例裁掉各查询末尾的行。
+	MaxResultKiB int `json:"maxResultKiB,omitempty"`
+	// MaxRawMiB 为读取 Grafana 原始响应的上限，0 表示默认 2 MiB；超过时整次调用失败。
+	MaxRawMiB int            `json:"maxRawMiB,omitempty"`
+	Queries   []GrafanaQuery `json:"queries"`
 }
 
 type GrafanaQuery struct {
@@ -571,6 +575,12 @@ func (d Definition) validateGrafana() error {
 	if len(d.Grafana.DefaultFrom) > 128 || len(d.Grafana.DefaultTo) > 128 {
 		return fmt.Errorf("默认时间值长度不能超过 128 字节")
 	}
+	if d.Grafana.MaxResultKiB < 0 || d.Grafana.MaxResultKiB > maxResponseBytes>>10 {
+		return fmt.Errorf("结果大小上限须在 0–%d KiB 之间", maxResponseBytes>>10)
+	}
+	if d.Grafana.MaxRawMiB < 0 || d.Grafana.MaxRawMiB > grafanaMaxRawMiB {
+		return fmt.Errorf("原始响应上限须在 0–%d MiB 之间", grafanaMaxRawMiB)
+	}
 	if len(d.Grafana.Queries) == 0 || len(d.Grafana.Queries) > 20 {
 		return fmt.Errorf("请配置 1–20 条查询语句")
 	}
@@ -963,7 +973,11 @@ type formattedGrafanaEntry struct {
 	DataType    string                 `json:"dataType,omitempty"`
 	Status      int                    `json:"status,omitempty"`
 	Error       string                 `json:"error,omitempty"`
+	Truncated   bool                   `json:"truncated,omitempty"`
+	Hint        string                 `json:"hint,omitempty"`
 	Frames      []formattedGrafanaItem `json:"frames"`
+	rowsCapped  bool
+	sizeCapped  bool
 }
 
 type formattedGrafanaItem struct {
@@ -994,7 +1008,100 @@ func formatGrafanaValue(fieldType string, v any) any {
 	return v
 }
 
-func formatGrafanaResponse(from, to string, queries []GrafanaQuery, raw []byte) ([]byte, error) {
+const (
+	grafanaDefaultMaxLines     = 100
+	grafanaDefaultMaxResultKiB = 128
+	grafanaMaxRawMiB           = 16
+	grafanaTruncateAdvice      = "，请缩小时间范围、增加过滤条件，或改用聚合查询统计总量"
+)
+
+// rowsCapped 判断日志查询的原始行数是否达到下发给数据源的条数上限（达到即视为可能被截断）。
+func (q GrafanaQuery) rowsCapped(rawRows int) bool {
+	if q.resolvedDataType() != "logs" || q.esAggregation() || !slices.Contains(grafanaSpecOf(q.DatasourceType).Options, "maxLines") {
+		return false
+	}
+	limit := q.MaxLines
+	if limit <= 0 {
+		limit = grafanaDefaultMaxLines
+	}
+	return rawRows >= limit
+}
+
+func (e *formattedGrafanaEntry) markTruncated() {
+	e.Truncated = true
+	switch {
+	case e.rowsCapped && e.sizeCapped:
+		e.Hint = "结果条数和大小均已达上限" + grafanaTruncateAdvice
+	case e.sizeCapped:
+		e.Hint = "结果大小已达上限" + grafanaTruncateAdvice
+	default:
+		e.Hint = "结果条数已达上限" + grafanaTruncateAdvice
+	}
+}
+
+// trimGrafanaRows 在各帧行数据合计超过 limit 字节时按比例裁掉末尾的行；时序帧已由 LTTB 限点，不计入也不裁剪。
+func trimGrafanaRows(out *formattedGrafanaResponse, limit int) {
+	for {
+		total := 0
+		for _, entry := range out.Results {
+			for _, f := range entry.Frames {
+				if f.Rows != nil {
+					b, _ := json.Marshal(*f.Rows)
+					total += len(b)
+				}
+			}
+		}
+		if total <= limit {
+			return
+		}
+		ratio := float64(limit) / float64(total) * 0.9
+		cut := false
+		for ref, entry := range out.Results {
+			for i := range entry.Frames {
+				f := &entry.Frames[i]
+				if f.Rows == nil || len(*f.Rows) == 0 {
+					continue
+				}
+				n := len(*f.Rows)
+				keep := min(int(float64(n)*ratio), n-1)
+				*f.Rows = (*f.Rows)[:keep]
+				if f.RowCount != nil {
+					*f.RowCount = keep
+				}
+				entry.sizeCapped, cut = true, true
+			}
+			if entry.sizeCapped {
+				entry.markTruncated()
+			}
+			out.Results[ref] = entry
+		}
+		if !cut {
+			return
+		}
+	}
+}
+
+// grafanaHints 汇总各查询的截断提示，供调试页置顶显示，并在输出字段映射丢掉结果里的 hint 时另行带给客户端。
+func grafanaHints(formatted []byte) string {
+	var parsed struct {
+		Results map[string]struct {
+			Hint string `json:"hint"`
+		} `json:"results"`
+	}
+	if json.Unmarshal(formatted, &parsed) != nil {
+		return ""
+	}
+	var lines []string
+	for ref, entry := range parsed.Results {
+		if entry.Hint != "" {
+			lines = append(lines, "查询 "+ref+"："+entry.Hint)
+		}
+	}
+	sort.Strings(lines)
+	return strings.Join(lines, "\n")
+}
+
+func formatGrafanaResponse(from, to string, queries []GrafanaQuery, maxResultKiB int, raw []byte) ([]byte, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var parsed grafanaDSResponse
@@ -1032,6 +1139,7 @@ func formatGrafanaResponse(from, to string, queries []GrafanaQuery, raw []byte) 
 			Error:       res.Error,
 			Frames:      make([]formattedGrafanaItem, 0, len(res.Frames)),
 		}
+		rawRows := 0
 		for _, frame := range res.Frames {
 			var notices []string
 			for _, notice := range frame.Schema.Meta.Notices {
@@ -1072,6 +1180,7 @@ func formatGrafanaResponse(from, to string, queries []GrafanaQuery, raw []byte) 
 					mergedLabels[k] = v
 				}
 			}
+			rawRows += rowCount
 			rows := make([]map[string]any, 0, rowCount)
 			for r := 0; r < rowCount; r++ {
 				row := make(map[string]any, len(fields))
@@ -1099,8 +1208,16 @@ func formatGrafanaResponse(from, to string, queries []GrafanaQuery, raw []byte) 
 			}
 			entry.Frames = append(entry.Frames, item)
 		}
+		if found && q.rowsCapped(rawRows) {
+			entry.rowsCapped = true
+			entry.markTruncated()
+		}
 		out.Results[refID] = entry
 	}
+	if maxResultKiB <= 0 {
+		maxResultKiB = grafanaDefaultMaxResultKiB
+	}
+	trimGrafanaRows(&out, maxResultKiB<<10)
 	return json.Marshal(out)
 }
 
