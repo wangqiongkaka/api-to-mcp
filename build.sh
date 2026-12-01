@@ -4,7 +4,7 @@ set -ex
 function make_output() {
     local process_name=`pwd | awk -F '/' '{ print $NF; }'`
     (
-        CGO_ENABLED=0 GOOS=linux GOARCH=amd64 ${GOROOT}/bin/go build -o ${process_name} &&
+        CGO_ENABLED=0 GOOS=linux GOARCH=amd64 ${GOROOT}/bin/go build -o ${process_name} ./cmd/server &&
         upx --lzma ${process_name} &&
         rm -rf output &&
         mkdir -p output &&
