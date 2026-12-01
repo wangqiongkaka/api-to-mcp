@@ -40,6 +40,9 @@ const authBusy = ref(false);
 const error = ref("");
 const toast = ref("");
 let toastTimer: ReturnType<typeof setTimeout>;
+let grafanaSyncTimer: ReturnType<typeof setTimeout> | undefined;
+// 仅保留当前编辑会话中刚被自动移除的参数配置，便于剪切/粘贴查询或误删重敲时保留原配置
+const removedGrafanaParams = new Map<string, Parameter>();
 const view = ref<"tools" | "approvals" | "tokens" | "grafana" | "users">("tools");
 const tools = ref<Tool[]>([]);
 const grafanaConnections = ref<GrafanaConnection[]>([]);
@@ -396,6 +399,7 @@ function canLeave() {
 
 async function logout() {
   if (!canLeave()) return;
+  resetGrafanaParameterSync();
   try {
     await api("/auth/logout", { method: "POST", body: "{}" });
     user.value = null;
@@ -410,6 +414,7 @@ async function logout() {
 
 async function navigate(next: typeof view.value) {
   if (!canLeave()) return;
+  resetGrafanaParameterSync();
   editor.value = null;
   view.value = next;
   error.value = "";
@@ -427,6 +432,7 @@ async function navigate(next: typeof view.value) {
 
 function openEditor(definition: Definition, id: number | null = null) {
   if (!canLeave()) return;
+  resetGrafanaParameterSync();
   editor.value = definitionOf(definition);
   selectedId.value = id;
   baseline.value = JSON.stringify(editor.value);
@@ -456,6 +462,7 @@ function switchEditorKind(kind: "http" | "grafana") {
   if (!editor.value || selectedId.value !== null) return;
   const currentlyGrafana = editor.value.kind === "grafana";
   if ((kind === "grafana") === currentlyGrafana) return;
+  resetGrafanaParameterSync();
   const name = editor.value.name;
   const description = editor.value.description;
   const timeoutSeconds = editor.value.timeoutSeconds;
@@ -480,11 +487,15 @@ function switchEditorKind(kind: "http" | "grafana") {
 function onGrafanaConnectionChange() {
   const g = editor.value?.grafana;
   if (!g) return;
+  const hadGroupByPlaceholder = g.queries.some((q) => esAggregation(q) && Boolean(q.groupBy?.includes("{{")));
   for (const q of g.queries) {
     q.datasourceUid = "";
     q.datasourceType = "";
     q.datasourceName = "";
     q.queryMode = "";
+  }
+  if (hadGroupByPlaceholder) {
+    syncGrafanaParameters(false);
   }
   void loadDatasources(g.connectionId, true);
 }
@@ -512,7 +523,10 @@ function addGrafanaQuery() {
 function removeGrafanaQuery(index: number) {
   const g = editor.value?.grafana;
   if (!g || g.queries.length <= 1) return;
-  g.queries.splice(index, 1);
+  const [removed] = g.queries.splice(index, 1);
+  if (removed && /\{\{/.test(queryPlaceholderText(removed))) {
+    syncGrafanaParameters(false);
+  }
 }
 
 function clearQueryTypeSpecificFields(q: GrafanaQuery) {
@@ -549,6 +563,7 @@ function metricsAnalysisSummary(q: GrafanaQuery) {
 }
 
 function selectQueryDatasource(q: GrafanaQuery, uid: string) {
+  const hadGroupByPlaceholder = esAggregation(q) && Boolean(q.groupBy?.includes("{{"));
   const ds = grafanaDatasources.value.find((item) => item.uid === uid);
   q.datasourceUid = uid;
   if (ds) {
@@ -560,6 +575,9 @@ function selectQueryDatasource(q: GrafanaQuery, uid: string) {
   } else {
     q.datasourceType = "";
     q.datasourceName = "";
+  }
+  if (hadGroupByPlaceholder) {
+    syncGrafanaParameters(false);
   }
 }
 
@@ -575,29 +593,86 @@ function queryOptionEnabled(q: GrafanaQuery, option: string) {
   return grafanaSpecOf(q.datasourceType).options.includes(option);
 }
 
-function extractGrafanaParameters() {
+function cancelGrafanaParameterSync() {
+  if (grafanaSyncTimer !== undefined) {
+    clearTimeout(grafanaSyncTimer);
+    grafanaSyncTimer = undefined;
+  }
+}
+
+function resetGrafanaParameterSync() {
+  cancelGrafanaParameterSync();
+  removedGrafanaParams.clear();
+}
+
+function syncGrafanaParameters(manual = false) {
+  cancelGrafanaParameterSync();
   const definition = editor.value;
-  if (!definition?.grafana || published.value) return;
+  if (!definition?.grafana || published.value || sharedTool.value) return;
   grafanaExtractionError.value = "";
   try {
-    const existing = new Map(definition.parameters.map((p) => [p.name.toLowerCase(), p]));
-    const added: Parameter[] = [];
+    const desiredByLower = new Map<string, string>();
+    const desiredOrder: string[] = [];
     for (const q of definition.grafana.queries) {
-      if (/\{\{\s*\}\}/.test(q.expr)) {
-        throw new Error(`查询 ${q.refId || ""} 包含空占位符 {{}}`);
+      const text = queryPlaceholderText(q);
+      if (/\{\{\s*\}\}/.test(text)) {
+        if (manual) {
+          throw new Error(`查询 ${q.refId || ""} 包含空占位符 {{}}`);
+        }
+        return;
       }
-      for (const match of queryPlaceholderText(q).matchAll(/\{\{([A-Za-z_][A-Za-z0-9_.-]{0,127})\}\}/g)) {
+      for (const match of text.matchAll(/\{\{([A-Za-z_][A-Za-z0-9_.-]{0,127})\}\}/g)) {
         const name = match[1];
         const lower = name.toLowerCase();
         if (lower === "from" || lower === "to") continue;
-        const found = existing.get(lower);
-        if (found) {
-          if (found.name !== name) {
-            throw new Error(`占位符与已有参数大小写不一致：${name}`);
+        const prev = desiredByLower.get(lower);
+        if (prev) {
+          if (prev !== name) {
+            throw new Error(`查询语句中存在大小写不一致的占位符：${prev} / ${name}`);
           }
           continue;
         }
-        const mapping: Parameter = {
+        desiredByLower.set(lower, name);
+        desiredOrder.push(lower);
+      }
+    }
+    if (desiredOrder.length > 100) {
+      throw new Error("最多配置 100 个参数，请减少占位符");
+    }
+
+    const next: Parameter[] = [];
+    const keptByLower = new Set<string>();
+    let removed = 0;
+    let renamed = 0;
+    let added = 0;
+
+    for (const p of definition.parameters) {
+      const lower = p.name.trim().toLowerCase();
+      const targetName = lower ? desiredByLower.get(lower) : undefined;
+      if (targetName && !keptByLower.has(lower)) {
+        if (p.name !== targetName) {
+          p.name = targetName;
+          renamed++;
+        }
+        keptByLower.add(lower);
+        next.push(p);
+      } else {
+        removed++;
+        if (lower && !keptByLower.has(lower)) {
+          removedGrafanaParams.set(lower, { ...p, enum: p.enum ? [...p.enum] : undefined });
+        }
+      }
+    }
+
+    for (const lower of desiredOrder) {
+      if (keptByLower.has(lower)) continue;
+      const name = desiredByLower.get(lower)!;
+      const stashed = removedGrafanaParams.get(lower);
+      if (stashed) {
+        removedGrafanaParams.delete(lower);
+        next.push({ ...stashed, name, in: "query" });
+      } else {
+        next.push({
           name,
           description: "",
           in: "query",
@@ -605,23 +680,54 @@ function extractGrafanaParameters() {
           required: true,
           fixed: false,
           value: "",
-        };
-        added.push(mapping);
-        existing.set(lower, mapping);
+        });
       }
+      added++;
     }
-    if (definition.parameters.length + added.length > 100) {
-      throw new Error("最多配置 100 个参数，请减少占位符或移除不需要的参数");
+
+    if (added || removed || renamed) {
+      definition.parameters = next;
     }
-    if (!added.length) {
-      notify("查询语句中没有可新增的占位符（from / to 为内置时间参数）");
+    if (!manual) return;
+
+    preview.value = "schema";
+    if (!added && !removed && !renamed) {
+      notify(desiredOrder.length ? "变量参数已与当前占位符一致" : "查询语句中没有可同步的占位符（from / to 为内置时间参数）");
       return;
     }
-    definition.parameters.push(...added);
-    preview.value = "schema";
-    notify(`已生成 ${added.length} 个查询变量参数，请在参数表确认说明与类型`);
+    const parts: string[] = [];
+    if (added) parts.push(`新增 ${added} 个`);
+    if (removed) parts.push(`移除 ${removed} 个`);
+    if (renamed && !added && !removed) parts.push(`更新 ${renamed} 个名称`);
+    notify(`已同步查询变量参数：${parts.join("，")}`);
   } catch (e) {
     grafanaExtractionError.value = message(e);
+  }
+}
+
+function scheduleGrafanaParameterSync() {
+  cancelGrafanaParameterSync();
+  grafanaSyncTimer = setTimeout(() => {
+    grafanaSyncTimer = undefined;
+    syncGrafanaParameters(false);
+  }, 250);
+}
+
+function flushGrafanaParameterSync() {
+  if (grafanaSyncTimer !== undefined) {
+    syncGrafanaParameters(false);
+  }
+}
+
+function onGrafanaQueryInput() {
+  grafanaExtractionError.value = "";
+  scheduleGrafanaParameterSync();
+}
+
+function onGrafanaQueryModeChange(q: GrafanaQuery) {
+  clearQueryTypeSpecificFields(q);
+  if (q.groupBy?.includes("{{")) {
+    syncGrafanaParameters(false);
   }
 }
 
@@ -915,6 +1021,7 @@ function trialArguments() {
 
 async function save() {
   if (!editor.value) return;
+  flushGrafanaParameterSync();
   saving.value = true;
   error.value = "";
   try {
@@ -928,6 +1035,7 @@ async function save() {
     );
     await refreshTools();
     editor.value = definitionOf(record);
+    resetGrafanaParameterSync();
     selectedId.value = record.id;
     baseline.value = JSON.stringify(editor.value);
     preview.value = "schema";
@@ -1181,6 +1289,7 @@ onMounted(async () => {
 onUnmounted(() => {
   window.removeEventListener("beforeunload", beforeUnload);
   clearTimeout(toastTimer);
+  cancelGrafanaParameterSync();
 });
 </script>
 
@@ -1712,14 +1821,14 @@ onUnmounted(() => {
                     <div class="parameter-heading">
                       <div class="group-title">
                         <h2>查询语句</h2>
-                        <HelpHint label="查询语句说明" text="支持添加多条查询（A、B、C...），每条可选不同数据源。在语句中使用 {{host_ip}} 等占位符声明变量，点击右侧按钮自动提取参数。用 [[ ... ]] 包住可选条件，例如 [[status:={{status}}]]：片段里的参数都没填时整段删除。参数值会按数据源语法自动转义；放在引号外的客户端值只能包含字母、数字和 _ . : + -。" />
+                        <HelpHint label="查询语句说明" text="支持添加多条查询（A、B、C...），每条可选不同数据源。在语句中使用 {{host_ip}} 等占位符声明变量，下方变量参数会自动同步增删，也可点击右侧按钮立即同步。用 [[ ... ]] 包住可选条件，例如 [[status:={{status}}]]：片段里的参数都没填时整段删除。参数值会按数据源语法自动转义；放在引号外的客户端值只能包含字母、数字和 _ . : + -。" />
                       </div>
                       <div class="button-row">
                         <button
                           type="button"
                           class="button small"
-                          @click="extractGrafanaParameters"
-                        >从占位符生成参数</button>
+                          @click="syncGrafanaParameters(true)"
+                        >从占位符同步参数</button>
                         <button
                           type="button"
                           class="button small"
@@ -1806,7 +1915,7 @@ onUnmounted(() => {
                             <select
                               v-model="q.queryMode"
                               :aria-label="`查询 ${q.refId || qIndex + 1} 模式`"
-                              @change="clearQueryTypeSpecificFields(q)"
+                              @change="onGrafanaQueryModeChange(q)"
                             >
                               <option
                                 v-for="opt in queryModeOptions(q.datasourceType)"
@@ -1823,6 +1932,7 @@ onUnmounted(() => {
                               spellcheck="false"
                               :aria-label="`查询 ${q.refId || qIndex + 1} 分组字段`"
                               placeholder="如 upstream_addr, status"
+                              @input="onGrafanaQueryInput"
                             />
                           </label>
                           <label v-if="esAggregation(q)">
@@ -1889,7 +1999,7 @@ onUnmounted(() => {
                             class="code-input"
                             :aria-label="`查询 ${q.refId || qIndex + 1} 语句`"
                             :placeholder="queryExprPlaceholder(q.datasourceType)"
-                            @input="grafanaExtractionError = ''"
+                            @input="onGrafanaQueryInput"
                           />
                         </label>
 

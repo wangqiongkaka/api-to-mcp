@@ -557,6 +557,7 @@ test("管理员配置 Grafana 连接并创建多条查询工具与调试发布",
   await expect(page.getByLabel("查询 A 数据类型")).toHaveValue("metrics");
 
   await page.getByLabel("查询 A 语句").fill('up{instance=~"{{host_ip}}.*"}');
+  await expect(page.getByLabel("参数 1 名称")).toHaveValue("host_ip");
   await page.getByText("时序降采样与突变点参数").click();
   await page.getByLabel("查询 A 返回降采样序列").check();
   await page.getByLabel("查询 A LTTB 目标点数").fill("60");
@@ -565,16 +566,39 @@ test("管理员配置 Grafana 连接并创建多条查询工具与调试发布",
   await page.getByRole("button", { name: /添加查询/ }).click();
   await page.getByLabel("查询 2 数据源").selectOption("vmlogs-main");
   await expect(page.getByLabel("查询 B 数据类型")).toHaveValue("logs");
-  await page.getByLabel("查询 B 语句").fill('host:"{{host_ip}}" [[AND env:"{{env}}"]]');
-  // 模拟上游每次返回 1 条日志，上限设为 1 以触发条数截断提示
-  await page.getByLabel("最大返回条数（选填）").fill("1");
-  await page.getByRole("button", { name: "从占位符生成参数" }).click();
-
+  await page.getByLabel("查询 B 语句").fill('host:"{{host_ip}}" [[AND env:"{{env}}"]] [[AND region:"{{region}}"]]');
   await expect(page.getByLabel("参数 1 名称")).toHaveValue("host_ip");
   await expect(page.getByLabel("参数 2 名称")).toHaveValue("env");
+  await expect(page.getByLabel("参数 3 名称")).toHaveValue("region");
+
   await page.getByLabel("参数 2 映射方式").selectOption("true");
   await page.getByLabel("参数 2 固定值").fill("prod");
   await page.getByLabel("参数 1 可选值").fill("10.20.30.40, 10.0.0.1");
+  // 移除查询 B 中 region 占位符后自动删除多余参数，并保留其余参数已有配置
+  await page.getByLabel("查询 B 语句").fill('host:"{{host_ip}}" [[AND env:"{{env}}"]]');
+  await expect(page.getByLabel("参数 3 名称")).toHaveCount(0);
+  await expect(page.getByLabel("参数 1 可选值")).toHaveValue("10.20.30.40, 10.0.0.1");
+  await expect(page.getByLabel("参数 2 固定值")).toHaveValue("prod");
+
+  // 新增临时查询 C 自动添加参数，删除查询 C 后自动移除对应参数
+  await page.getByRole("button", { name: /添加查询/ }).click();
+  await page.getByLabel("查询 C 语句").fill('service="{{only_c}}"');
+  await expect(page.getByLabel("参数 3 名称")).toHaveValue("only_c");
+  await page.getByRole("button", { name: "删除查询 C" }).click();
+  await expect(page.getByLabel("参数 3 名称")).toHaveCount(0);
+
+  // 模拟上游每次返回 1 条日志，上限设为 1 以触发条数截断提示
+  await page.getByLabel("最大返回条数（选填）").fill("1");
+  // 手动添加多余参数后点击「从占位符同步参数」立即清理
+  await page.getByRole("button", { name: "＋ 添加参数" }).click();
+  await page.getByLabel("参数 3 名称").fill("stale_param");
+  await page.getByRole("button", { name: "从占位符同步参数" }).click();
+  await expect(page.getByLabel("参数 3 名称")).toHaveCount(0);
+  await expect(page.locator(".toast")).toContainText("移除 1 个");
+  await page.screenshot({ path: testInfo.outputPath("grafana-auto-sync-params.png"), fullPage: true });
+
+  await expect(page.getByLabel("参数 1 名称")).toHaveValue("host_ip");
+  await expect(page.getByLabel("参数 2 名称")).toHaveValue("env");
   await expect(page.locator(".schema-preview")).toContainText('"enum"');
   await expect(page.locator(".schema-preview")).toContainText('"10.0.0.1"');
 
