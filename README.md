@@ -160,6 +160,8 @@ npm --prefix web run build
 go run ./cmd/server
 ```
 
+可通过 `-config <路径>` 指定 `KEY=VALUE` 格式的配置文件启动（如 `go run ./cmd/server -config /etc/api-to-mcp/app.env`），`-init -config <路径>` 可将初始配置生成到指定路径；进程中已设置的环境变量优先于配置文件，显式指定的配置文件不存在时会报错退出。
+
 保持后端运行，在另一终端执行 `npm --prefix web run dev`，打开 <http://127.0.0.1:5178>。Vite 会将 `/api` 和 `/mcp` 代理到 Go 服务。
 
 ## 验证
