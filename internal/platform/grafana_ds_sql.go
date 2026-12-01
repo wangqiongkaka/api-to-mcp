@@ -10,12 +10,13 @@ var sqlModes = []grafanaQueryMode{
 const sqlPlaceholder = "例如：SELECT * FROM events WHERE host_ip = '{{host_ip}}' LIMIT 100"
 
 var clickhouseDatasource = grafanaDatasourceSpec{
-	Family:          "clickhouse",
-	Keywords:        []string{"clickhouse"},
-	DefaultDataType: "metrics",
-	Placeholder:     sqlPlaceholder,
-	Modes:           sqlModes,
-	Options:         []string{},
+	Family:              "clickhouse",
+	Keywords:            []string{"clickhouse"},
+	DefaultDataType:     "metrics",
+	Placeholder:         sqlPlaceholder,
+	Modes:               sqlModes,
+	Options:             []string{},
+	RequireMaxLinesExpr: true,
 	dialect: func(string) grafanaDialect {
 		return grafanaDialect{quotes: map[byte]quoteEscape{'\'': escapeBackslashDouble, '"': escapeBackslashDouble, '`': escapeBackslashDouble}, lineComments: []string{"--", "#"}, blockComments: true, numericOnly: true}
 	},
@@ -31,12 +32,13 @@ var clickhouseDatasource = grafanaDatasourceSpec{
 }
 
 var sqlDatasource = grafanaDatasourceSpec{
-	Family:          "sql",
-	Keywords:        []string{"mysql", "postgres", "mssql", "sqlite", "trino", "oracle", "snowflake"},
-	DefaultDataType: "metrics",
-	Placeholder:     sqlPlaceholder,
-	Modes:           sqlModes,
-	Options:         []string{},
+	Family:              "sql",
+	Keywords:            []string{"mysql", "postgres", "mssql", "sqlite", "trino", "oracle", "snowflake"},
+	DefaultDataType:     "metrics",
+	Placeholder:         sqlPlaceholder,
+	Modes:               sqlModes,
+	Options:             []string{},
+	RequireMaxLinesExpr: true,
 	// MySQL 与 PostgreSQL 的反斜杠规则相反，需按具体类型区分。
 	dialect: func(dsType string) grafanaDialect {
 		t := strings.ToLower(dsType)

@@ -144,6 +144,10 @@ func TestGrafanaDatasourceSpecsComplete(t *testing.T) {
 				t.Fatalf("%s 的配置项 %s 前端无法识别", spec.Family, o)
 			}
 		}
+		wantRequireExpr := spec.Family == "clickhouse" || spec.Family == "sql"
+		if spec.RequireMaxLinesExpr != wantRequireExpr {
+			t.Fatalf("%s 的 RequireMaxLinesExpr=%v，期望 %v", spec.Family, spec.RequireMaxLinesExpr, wantRequireExpr)
+		}
 	}
 	b, err := json.Marshal(map[string]any{"specs": grafanaDatasourceSpecs, "fallback": genericDatasource})
 	if err != nil || !strings.Contains(string(b), `"modes":[{"value":"","label":"区间查询（range，默认）"},{"value":"instant"`) {

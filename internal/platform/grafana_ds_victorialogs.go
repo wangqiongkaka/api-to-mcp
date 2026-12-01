@@ -24,13 +24,9 @@ var victoriaLogsDatasource = grafanaDatasourceSpec{
 		default:
 			mode = "instant"
 		}
-		maxLines := q.MaxLines
-		if maxLines <= 0 {
-			maxLines = grafanaDefaultMaxLines
-		}
 		item["expr"] = expr
 		item["queryType"] = mode
-		item["maxLines"] = maxLines
+		item["maxLines"] = q.effectiveMaxLines()
 		if q.Interval != "" {
 			item["step"] = strings.TrimSpace(q.Interval)
 			item["interval"] = strings.TrimSpace(q.Interval)

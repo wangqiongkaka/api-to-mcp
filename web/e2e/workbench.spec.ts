@@ -795,3 +795,57 @@ test("管理员配置 Grafana 连接并创建多条查询工具与调试发布",
   await expect(page.getByLabel("原始响应上限（MiB，选填）")).toHaveValue("4");
   expect(consoleErrors).toEqual([]);
 });
+
+test("SQL 日志查询须使用 {{maxLines}} 限制条数并触发截断提示", async ({ page }, testInfo) => {
+  const consoleErrors: string[] = [];
+  page.on("pageerror", (error) => consoleErrors.push(error.message));
+
+  await page.goto("/");
+  await page.getByLabel("用户名", { exact: true }).fill(envConfig.ADMIN_USERNAME || "admin");
+  await page.getByLabel("密码", { exact: true }).fill(envConfig.ADMIN_PASSWORD!);
+  await page.getByRole("button", { name: "登录工作台" }).click();
+  await expect(page.getByRole("heading", { name: "接口库" })).toBeVisible();
+
+  const connName = `SQL 日志测试 ${Date.now()}`;
+  await page.getByRole("button", { name: /Grafana 连接/ }).click();
+  await page.getByRole("button", { name: /新建连接/ }).click();
+  await page.getByLabel("连接名称").fill(connName);
+  await page.getByLabel("Grafana 地址").fill("http://127.0.0.1:8099");
+  await page.getByRole("textbox", { name: /Token/ }).fill("glsa_e2e_token");
+  await page.getByRole("button", { name: "保存连接" }).click();
+  await expect(page.locator("table")).toContainText(connName);
+
+  await page.locator("nav").getByRole("button", { name: /接口库/ }).click();
+  await page.getByRole("button", { name: "新建接口", exact: true }).click();
+  await page.getByRole("group", { name: "工具类型" }).getByRole("button", { name: "Grafana 查询", exact: true }).click();
+
+  const toolName = `ch_logs_${Date.now()}`;
+  await page.getByLabel("工具名称").fill(toolName);
+  await page.getByLabel("用途描述").fill("ClickHouse 日志查询统一条数限制测试");
+  await page.getByLabel("Grafana 连接", { exact: true }).selectOption({ label: `${connName}（http://127.0.0.1:8099）` });
+  await page.getByLabel("查询 1 数据源").selectOption("ch-main");
+  await expect(page.getByLabel("查询 A 数据类型")).toHaveValue("metrics");
+  await page.getByLabel("查询 A 数据类型").selectOption("logs");
+
+  await expect(page.getByLabel("最大返回条数（选填）")).toBeVisible();
+  await expect(page.getByText(/SQL 日志查询须在语句中使用/)).toBeVisible();
+
+  // 未引用 {{maxLines}} 时拒绝保存
+  await page.getByLabel("查询 A 语句").fill("SELECT * FROM logs LIMIT 10");
+  await page.getByRole("button", { name: "保存草稿" }).click();
+  await expect(page.getByRole("alert")).toContainText("请在查询语句中使用 {{maxLines}} 限制返回条数");
+
+  // 使用 {{maxLines}} 后可正常保存，且不会加入变量参数映射表
+  await page.getByLabel("最大返回条数（选填）").fill("1");
+  await page.getByLabel("查询 A 语句").fill("SELECT * FROM logs LIMIT {{maxLines}}");
+  await expect(page.getByLabel("参数 1 名称")).toHaveCount(0);
+  await page.getByRole("button", { name: "保存草稿" }).click();
+  await expect(page.getByRole("button", { name: "发送请求" })).toBeEnabled();
+
+  await page.getByRole("button", { name: "发送请求" }).click();
+  await expect(page.getByText("HTTP 200", { exact: true })).toBeVisible();
+  await expect(page.locator(".call-result pre").first()).toContainText("SELECT * FROM logs LIMIT 1");
+  await expect(page.locator(".call-hint")).toHaveText(/^查询 A：结果条数已达上限，请缩小时间范围/);
+  await page.screenshot({ path: testInfo.outputPath("sql-logs-maxlines.png"), fullPage: true });
+  expect(consoleErrors).toEqual([]);
+});

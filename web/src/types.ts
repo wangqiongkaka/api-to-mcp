@@ -188,6 +188,7 @@ export interface GrafanaDatasourceSpec {
   placeholder: string;
   modes: GrafanaQueryMode[];
   options: string[];
+  requireMaxLinesExpr?: boolean;
 }
 
 const unknownDatasource: GrafanaDatasourceSpec = {
