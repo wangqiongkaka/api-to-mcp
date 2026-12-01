@@ -749,7 +749,48 @@ test("管理员配置 Grafana 连接并创建多条查询工具与调试发布",
   await expect(toolRow).toContainText("METRICS");
   await expect(toolRow).toContainText("LOGS");
   await page.screenshot({ path: testInfo.outputPath("grafana-library-desktop.png"), fullPage: true });
-  await toolRow.getByRole("button", { name: "配置", exact: true }).click();
+
+  const viewSwitch = page.getByRole("group", { name: "视图模式" });
+  await viewSwitch.getByRole("button", { name: "卡片" }).click();
+  await expect(page.locator(".tool-cards")).toBeVisible();
+  await expect(page.locator(".tool-table")).toHaveCount(0);
+  const toolCard = page.locator(".tool-card", { hasText: toolName });
+  await expect(toolCard).toContainText("GRAFANA");
+  await expect(toolCard).toContainText("METRICS");
+  await expect(toolCard).toContainText("LOGS");
+  await expect(toolCard).toContainText("已发布");
+  await expect(toolCard.getByRole("button", { name: "配置", exact: true })).toBeVisible();
+  await expect(toolCard.getByRole("button", { name: "设为公共", exact: true })).toBeVisible();
+  await expect(toolCard.getByRole("button", { name: "删除", exact: true })).toBeVisible();
+  await expect(toolCard.getByRole("button", { name: "复制", exact: true })).toBeVisible();
+
+  await page.reload();
+  await expect(viewSwitch.getByRole("button", { name: "卡片" })).toHaveAttribute("aria-pressed", "true");
+  await expect(toolCard).toBeVisible();
+
+  const searchInput = page.getByPlaceholder("搜索名称、描述或地址");
+  await searchInput.fill("__no_matching_tool__");
+  await expect(page.locator(".no-results")).toBeVisible();
+  await searchInput.fill("");
+  await expect(toolCard).toBeVisible();
+
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: testInfo.outputPath("library-cards-desktop.png") });
+  await page.setViewportSize({ width: 393, height: 852 });
+  await expect(toolCard).toBeVisible();
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+  ).toBe(true);
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: testInfo.outputPath("library-cards-mobile.png") });
+  await page.setViewportSize({ width: 1440, height: 1060 });
+
+  await viewSwitch.getByRole("button", { name: "列表" }).click();
+  await expect(page.locator(".tool-table")).toBeVisible();
+  await viewSwitch.getByRole("button", { name: "卡片" }).click();
+  await expect(toolCard).toBeVisible();
+
+  await toolCard.getByRole("button", { name: "配置", exact: true }).click();
   await expect(page.getByLabel("结果大小上限（KiB，选填）")).toHaveValue("256");
   await expect(page.getByLabel("原始响应上限（MiB，选填）")).toHaveValue("4");
   expect(consoleErrors).toEqual([]);

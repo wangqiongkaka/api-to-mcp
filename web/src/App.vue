@@ -69,6 +69,24 @@ const approvalStatus: Record<Approval["status"], [string, string]> = {
 const allowedOrigins = ref<string[]>([]);
 const search = ref("");
 const filter = ref("all");
+type ToolViewMode = "table" | "card";
+const toolViewStorageKey = "api-to-mcp:tool-view";
+function loadToolView(): ToolViewMode {
+  try {
+    return window.localStorage.getItem(toolViewStorageKey) === "card" ? "card" : "table";
+  } catch {
+    return "table";
+  }
+}
+const toolView = ref<ToolViewMode>(loadToolView());
+function setToolView(mode: ToolViewMode) {
+  toolView.value = mode;
+  try {
+    window.localStorage.setItem(toolViewStorageKey, mode);
+  } catch {
+    // 忽略浏览器隐私模式下的存储受限
+  }
+}
 const editor = ref<Definition | null>(null);
 const selectedId = ref<number | null>(null);
 const baseline = ref("");
@@ -1493,11 +1511,40 @@ onUnmounted(() => {
               草稿 <span>{{ tools.length - publishedCount }}</span>
             </button>
           </div>
-          <label class="search-box"
-            ><span class="sr-only">搜索接口</span
-            ><span aria-hidden="true">⌕</span
-            ><input v-model="search" placeholder="搜索名称、描述或地址"
-          /></label>
+          <div class="toolbar-actions">
+            <label class="search-box"
+              ><span class="sr-only">搜索接口</span
+              ><span aria-hidden="true">⌕</span
+              ><input v-model="search" placeholder="搜索名称、描述或地址"
+            /></label>
+            <div class="kind-switch view-switch" role="group" aria-label="视图模式">
+              <button
+                type="button"
+                :class="{ selected: toolView === 'table' }"
+                :aria-pressed="toolView === 'table'"
+                @click="setToolView('table')"
+              >
+                <svg viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M2.5 4h11M2.5 8h11M2.5 12h11" />
+                </svg>
+                列表
+              </button>
+              <button
+                type="button"
+                :class="{ selected: toolView === 'card' }"
+                :aria-pressed="toolView === 'card'"
+                @click="setToolView('card')"
+              >
+                <svg viewBox="0 0 16 16" aria-hidden="true">
+                  <rect x="2" y="2.5" width="5" height="4.5" rx="1" />
+                  <rect x="9" y="2.5" width="5" height="4.5" rx="1" />
+                  <rect x="2" y="9" width="5" height="4.5" rx="1" />
+                  <rect x="9" y="9" width="5" height="4.5" rx="1" />
+                </svg>
+                卡片
+              </button>
+            </div>
+          </div>
         </div>
         <div v-if="tools.length === 0" class="empty-state panel">
           <div class="empty-illustration" aria-hidden="true">
@@ -1514,7 +1561,7 @@ onUnmounted(() => {
           </div>
           <small>示例使用公司内网地址，实际调用需要网络可达。</small>
         </div>
-        <div v-else class="panel table-wrap">
+        <div v-else-if="toolView === 'table'" class="panel table-wrap">
           <table class="tool-table">
             <thead>
               <tr>
@@ -1586,6 +1633,68 @@ onUnmounted(() => {
               </tr>
             </tbody>
           </table>
+        </div>
+        <div v-else-if="visibleTools.length === 0" class="panel no-results">
+          没有符合条件的接口，请调整搜索条件。
+        </div>
+        <div v-else class="tool-cards" role="list" aria-label="接口卡片列表">
+          <article v-for="t in visibleTools" :key="t.id" class="panel tool-card" role="listitem">
+            <div class="tool-card-head">
+              <div v-if="t.kind === 'grafana'" class="grafana-method-tags">
+                <span class="method grafana">GRAFANA</span>
+                <span
+                  v-for="dt in grafanaDataTypes(t)"
+                  :key="dt"
+                  :class="['badge', 'data-type', dt]"
+                >{{ dt === "metrics" ? "METRICS" : "LOGS" }}</span>
+              </div>
+              <span v-else :class="['method', t.method.toLowerCase()]">{{ t.method }}</span>
+              <div class="tool-card-badges">
+                <span :class="['badge', t.published ? 'success' : 'neutral']"
+                  ><i></i>{{ t.published ? "已发布" : "草稿" }}</span
+                >
+                <span v-if="t.public" class="badge neutral">公共</span>
+                <span v-if="t.approval" class="badge warning">需审批</span>
+              </div>
+            </div>
+            <div class="tool-card-body">
+              <button type="button" class="tool-name tool-card-title" @click="openEditor(t, t.id)">
+                {{ t.name }}
+              </button>
+              <p v-if="t.description" class="tool-card-desc" :title="t.description">
+                {{ t.description }}
+              </p>
+              <div
+                v-if="t.kind === 'grafana' || t.url"
+                class="tool-card-endpoint"
+                :title="t.kind === 'grafana' ? grafanaSummary(t) : t.url"
+              >
+                {{ t.kind === "grafana" ? grafanaSummary(t) : t.url }}
+              </div>
+            </div>
+            <div class="tool-card-footer">
+              <div class="tool-card-meta">
+                <span v-if="user.role === 'admin'" class="owner-name">{{ t.ownerName }}</span>
+                <span v-if="user.role === 'admin'" aria-hidden="true">·</span>
+                <span>{{ date(t.updatedAt) }}</span>
+              </div>
+              <div class="tool-card-actions">
+                <button v-if="isShared(t)" type="button" class="text-button" @click="openEditor(t, t.id)">调用</button>
+                <template v-else>
+                  <button type="button" class="text-button" @click="openEditor(t, t.id)">配置</button>
+                  <button
+                    v-if="user.role === 'admin' && t.ownerId === user.id"
+                    type="button"
+                    class="text-button"
+                    :disabled="sharing"
+                    @click="toggleSharing(t)"
+                  >{{ t.public ? "取消共享" : "设为公共" }}</button>
+                  <button type="button" class="text-button danger-text" @click="removeTool(t)">删除</button>
+                  <button type="button" class="text-button" :disabled="duplicating" @click="duplicateTool(t)">复制</button>
+                </template>
+              </div>
+            </div>
+          </article>
         </div>
         <div class="bottom-note">
           <span>固定参数由服务端填入，动态参数由客户端传入。</span
