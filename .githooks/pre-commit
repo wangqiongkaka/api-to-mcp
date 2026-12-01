@@ -1,0 +1,11 @@
+#!/bin/sh
+# ponytail: pre-commit 阶段无法改写作者，只能校验拒绝；身份注入靠 git yy-commit
+# ponytail: 分支名取首段匹配 user.<段>.email，如 yy / yy-foo → user.yy.email
+key=$(git symbolic-ref --quiet --short HEAD) || exit 0
+key=${key%%-*}
+want=$(git config "user.$key.email") || exit 0
+got=$(git var GIT_AUTHOR_IDENT | sed -n 's/.* <\(.*\)> [0-9]* [+-][0-9]*$/\1/p')
+[ "$got" = "$want" ] && exit 0
+echo "pre-commit: 分支 $key 要求作者 <$want>，当前 <$got>。" >&2
+echo "  修复：git commit --amend --reset-author  # 需先用正确身份：git yy-commit --amend --reset-author" >&2
+exit 1
