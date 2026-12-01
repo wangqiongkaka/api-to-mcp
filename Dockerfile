@@ -20,4 +20,4 @@ COPY --from=backend /api-to-mcp ./api-to-mcp
 COPY --from=web /web/dist ./web/dist
 USER app
 EXPOSE 8088
-CMD ["./api-to-mcp"]
+ENTRYPOINT ["./api-to-mcp"]

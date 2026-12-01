@@ -21,16 +21,31 @@ import (
 )
 
 func main() {
-	initialize := flag.Bool("init", false, "生成本地 .env 文件，不覆盖已有配置")
+	initialize := flag.Bool("init", false, "生成本地配置文件，不覆盖已有配置")
+	configPath := flag.String("config", "", "指定配置文件路径（KEY=VALUE 格式，默认读取当前目录 .env）")
 	flag.Parse()
+	explicitConfig := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "config" {
+			explicitConfig = true
+		}
+	})
+	trimmedConfig := strings.TrimSpace(*configPath)
 	if *initialize {
-		if err := initEnv(".env"); err != nil {
+		target := ".env"
+		if explicitConfig {
+			if trimmedConfig == "" {
+				log.Fatal("配置文件路径不能为空")
+			}
+			target = trimmedConfig
+		}
+		if err := initEnv(target); err != nil {
 			log.Fatal(err)
 		}
-		fmt.Println("已创建 .env（权限 0600）。初始管理员密码保存在 ADMIN_PASSWORD；请妥善保管配置文件。")
+		fmt.Printf("已创建 %s（权限 0600）。初始管理员密码保存在 ADMIN_PASSWORD；请妥善保管配置文件。\n", target)
 		return
 	}
-	if err := loadEnv(".env"); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := loadConfigFile(trimmedConfig, explicitConfig); err != nil {
 		log.Fatal(err)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -62,6 +77,19 @@ func env(key, fallback string) string {
 	return fallback
 }
 
+func loadConfigFile(path string, explicit bool) error {
+	if explicit {
+		if path == "" {
+			return fmt.Errorf("配置文件路径不能为空")
+		}
+		return loadEnv(path)
+	}
+	if err := loadEnv(".env"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 func loadEnv(path string) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -69,17 +97,29 @@ func loadEnv(path string) error {
 	}
 	defer f.Close()
 	s := bufio.NewScanner(f)
+	lineNo := 0
 	for s.Scan() {
-		line := strings.TrimSpace(s.Text())
+		lineNo++
+		line := s.Text()
+		if lineNo == 1 {
+			line = strings.TrimPrefix(line, "\uFEFF")
+		}
+		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		parts := strings.SplitN(line, "=", 2)
 		if len(parts) != 2 {
-			return fmt.Errorf(".env 行格式无效")
+			return fmt.Errorf("配置文件 %s 第 %d 行格式无效", path, lineNo)
 		}
 		key := strings.TrimSpace(parts[0])
+		if key == "" {
+			return fmt.Errorf("配置文件 %s 第 %d 行格式无效", path, lineNo)
+		}
 		value := strings.TrimSpace(parts[1])
+		if len(value) >= 2 && ((value[0] == '"' && value[len(value)-1] == '"') || (value[0] == '\'' && value[len(value)-1] == '\'')) {
+			value = value[1 : len(value)-1]
+		}
 		if _, ok := os.LookupEnv(key); !ok {
 			if err := os.Setenv(key, value); err != nil {
 				return err
