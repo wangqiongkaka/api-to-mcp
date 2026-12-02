@@ -1,6 +1,9 @@
 package platform
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+)
 
 var sqlModes = []grafanaQueryMode{
 	{Value: "", Label: "表格（table，默认）"},
@@ -66,4 +69,13 @@ var sqlDatasource = grafanaDatasourceSpec{
 		item["rawQuery"] = true
 		item["format"] = format
 	},
+}
+
+// sqlTrailingLimit 匹配语句末尾手写的数字 LIMIT（含 OFFSET 或 MySQL 的 a, b 写法），自动追加前须拒绝以免出现两个 LIMIT。
+var sqlTrailingLimit = regexp.MustCompile(`(?is)\blimit\s+\d+(\s*,\s*\d+|\s+offset\s+\d+)?[\s;]*$`)
+
+// sqlAutoLimit 表示未写 {{maxLines}} 的 SQL 日志查询可在末尾自动追加 LIMIT；MSSQL（TOP）与 Oracle（FETCH）语法不同，仍须手写。
+func sqlAutoLimit(dsType string) bool {
+	t := strings.ToLower(dsType)
+	return !strings.Contains(t, "mssql") && !strings.Contains(t, "oracle")
 }
