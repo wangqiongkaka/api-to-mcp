@@ -3,6 +3,7 @@ package platform
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"reflect"
@@ -177,7 +178,10 @@ func TestGrafanaDefinitionValidateAndSchema(t *testing.T) {
 		}},
 		{"空占位符", func(d *Definition) { d.Grafana.Queries[0].Expr = `up{instance="{{}}"}` }},
 		{"RefID 重复", func(d *Definition) { d.Grafana.Queries[1].RefID = "a" }},
-		{"数组参数不能用于 VictoriaLogs", func(d *Definition) { d.Parameters[0].Type = "array" }},
+		{"数组参数不能写在 VictoriaLogs 引号内", func(d *Definition) {
+			d.Parameters[0].Type = "array"
+			d.Grafana.Queries[1].Expr = `host:"{{host_ip}}"`
+		}},
 		{"说明超长", func(d *Definition) { d.Grafana.Queries[0].Description = strings.Repeat("说", 201) }},
 		{"非法 dataType", func(d *Definition) { d.Grafana.Queries[0].DataType = "traces" }},
 		{"不支持调用审批", func(d *Definition) { d.Approval = &ApprovalRule{Approver: "self"} }},
@@ -648,7 +652,7 @@ func TestFormatGrafanaResponseTruncation(t *testing.T) {
 		if !e.Truncated || e.Hint != want+grafanaTruncateAdvice || f.RowCount != len(f.Rows) || len(f.Rows) >= 20 {
 			t.Fatalf("%s 大小截断结果不符：%#v", ref, e)
 		}
-		if len(f.Rows) == 0 || f.Rows[0]["Time"] != "2023-11-14T22:13:20Z" {
+		if len(f.Rows) == 0 || f.Rows[0]["Time"] != "2023-11-15T06:13:20+08:00" {
 			t.Fatalf("%s 应保留开头的行：%#v", ref, f.Rows)
 		}
 	}
@@ -741,5 +745,121 @@ func TestGrafanaSQLLogsMaxLinesValidationAndRender(t *testing.T) {
 		if got != want {
 			t.Fatalf("查询 %d 渲染不符：got=%v want=%q", i, got, want)
 		}
+	}
+}
+
+func TestGrafanaTruncateLongRowPreservesFloor(t *testing.T) {
+	hugeStack := "NullPointerException at top\n" + strings.Repeat("at com.example.Frame(Main.java:10)\n", 150) + "Caused by: RootCause"
+	raw, _ := json.Marshal(map[string]any{
+		"results": map[string]any{
+			"A": map[string]any{
+				"status": 200,
+				"frames": []map[string]any{{
+					"schema": map[string]any{
+						"name":   "A",
+						"fields": []map[string]any{{"name": "Time", "type": "time"}, {"name": "_msg", "type": "string"}},
+					},
+					"data": map[string]any{
+						"values": []any{
+							[]any{1700000000000, 1700000001000},
+							[]any{hugeStack, "second row"},
+						},
+					},
+				}},
+			},
+		},
+	})
+	// 限制 1 KiB：旧逻辑会直接裁成 rows=[]；新逻辑至少保底保留 1 行且截断保留头尾。
+	out, err := formatGrafanaResponse("now-1h", "now", []GrafanaQuery{{RefID: "A", DatasourceType: "loki", DataType: "logs"}}, 1, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		Results map[string]struct {
+			Truncated bool   `json:"truncated"`
+			Hint      string `json:"hint"`
+			Frames    []struct {
+				RowCount int              `json:"rowCount"`
+				Rows     []map[string]any `json:"rows"`
+			} `json:"frames"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	entry := parsed.Results["A"]
+	if !entry.Truncated || !strings.Contains(entry.Hint, "结果大小已达上限") {
+		t.Fatalf("应标记大小截断提示：%#v", entry)
+	}
+	if len(entry.Frames) != 1 || entry.Frames[0].RowCount != 1 || len(entry.Frames[0].Rows) != 1 {
+		t.Fatalf("超长单行不应被裁成 0 行：%#v", entry.Frames)
+	}
+	msg, _ := entry.Frames[0].Rows[0]["_msg"].(string)
+	if !strings.Contains(msg, "NullPointerException at top") || !strings.Contains(msg, "Caused by: RootCause") || !strings.Contains(msg, "...[已省略") {
+		t.Fatalf("超长文本应保留头尾并注明省略字符数：%q", msg)
+	}
+}
+
+func TestGrafanaOutputFieldsTrimmedAfterProcessing(t *testing.T) {
+	// 20 行日志每行带 200 字节噪声字段（合计超 4 KiB），但配置 MaxResultKiB=1 与 keep_fields+dedupe 后不足 1 KiB：
+	// 应保留全部 20 条进 dedupe（totalRows=20），不能在预处理前就被裁掉。
+	const rowCount = 20
+	times := make([]any, rowCount)
+	msgs := make([]any, rowCount)
+	noises := make([]any, rowCount)
+	for i := range rowCount {
+		times[i] = 1700000000000 + i*1000
+		msgs[i] = fmt.Sprintf("order-%d timeout calling 10.0.0.%d", i+1, (i%2)+1)
+		noises[i] = strings.Repeat("n", 220)
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"results": map[string]any{
+			"A": map[string]any{
+				"status": 200,
+				"frames": []map[string]any{{
+					"schema": map[string]any{
+						"name":   "A",
+						"fields": []map[string]any{{"name": "Time", "type": "time"}, {"name": "_msg", "type": "string"}, {"name": "noise", "type": "string"}},
+					},
+					"data": map[string]any{"values": []any{times, msgs, noises}},
+				}},
+			},
+		},
+	})
+	formatted, err := formatGrafanaResponse("now-1h", "now", []GrafanaQuery{{RefID: "A", DatasourceType: "loki", DataType: "logs", MaxLines: 100}}, -1, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapped, err := mapOutput([]OutputField{{
+		Name:   "patterns",
+		Source: "response",
+		Value:  "/results/A/frames/0/rows",
+		Processors: []LogProcessor{
+			{Type: "keep_fields", Fields: []string{"Time", "_msg"}},
+			{Type: "dedupe", Masks: []string{`(?P<order>order-\d+)`}},
+		},
+	}}, formatted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, trimmed, err := trimMappedOutput(mapped, 1<<10); err != nil || trimmed {
+		t.Fatalf("精简去重后已低于 1 KiB，不应再被截断：trimmed=%v err=%v", trimmed, err)
+	}
+	if !strings.Contains(string(mapped), `"totalRows":20`) || !strings.Contains(string(mapped), `<order> timeout calling <IP>`) {
+		t.Fatalf("应统计完整 20 条并保留自定义占位符：%s", mapped)
+	}
+
+	// 若映射后本身仍超过体积预算，trimMappedOutput 应按预算裁末尾并保留开头项。
+	bigMapped, err := mapOutput([]OutputField{{
+		Name:   "rows",
+		Source: "response",
+		Value:  "/results/A/frames/0/rows",
+	}}, formatted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trimmedOut, wasTrimmed, err := trimMappedOutput(bigMapped, 1<<10)
+	if err != nil || !wasTrimmed || len(trimmedOut) > 1024 {
+		t.Fatalf("映射结果仍超 1 KiB 时应裁剪到预算内：trimmed=%v len=%d err=%v", wasTrimmed, len(trimmedOut), err)
 	}
 }

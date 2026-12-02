@@ -1,7 +1,11 @@
 package platform
 
 import (
+	"bytes"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -289,5 +293,83 @@ func TestLogProcessorSplitArrayAndChaining(t *testing.T) {
 	})
 	if len(scalarGot) != 2 || scalarGot[0]["ip"] != "10.0.0.1" || scalarGot[1]["ip"] != "10.0.0.2" {
 		t.Fatalf("标量数组拆分失败：%#v", scalarGot)
+	}
+}
+
+func TestLogProcessorFilterRows(t *testing.T) {
+	rows := []map[string]any{
+		{"_msg": "2026-12-02 INFO GET /healthz 200"},
+		{"_msg": "2026-12-02 ERROR db timeout"},
+		{"_msg": "2026-12-02 WARN retry ok"},
+	}
+	dropped := applyLogProcessorsToRows(rows, []LogProcessor{{Type: "filter_rows", FilterMode: "drop", Regex: `/healthz|WARN`}})
+	if len(dropped) != 1 || !strings.Contains(dropped[0]["_msg"].(string), "ERROR db timeout") {
+		t.Fatalf("drop 行过滤不符：%#v", dropped)
+	}
+	kept := applyLogProcessorsToRows(rows, []LogProcessor{{Type: "filter_rows", Regex: `(?<=ERROR\s)db`}})
+	if len(kept) != 1 || !strings.Contains(kept[0]["_msg"].(string), "db timeout") {
+		t.Fatalf("keep 行过滤（含后顾断言）不符：%#v", kept)
+	}
+	for _, bad := range [][]LogProcessor{
+		{{Type: "filter_rows", FilterMode: "only", Regex: "err"}},
+		{{Type: "filter_rows", FilterMode: "keep", Regex: ""}},
+		{{Type: "filter_rows", FilterMode: "drop", Regex: "("}},
+	} {
+		if err := validateLogProcessors("测试", normalizeLogProcessors(bad)); err == nil {
+			t.Fatalf("非法 filter_rows 配置应报错：%#v", bad)
+		}
+	}
+}
+
+func TestPreviewLogProcessorsMultiline(t *testing.T) {
+	app := &App{}
+	callPreview := func(payload map[string]any) (int, map[string]any) {
+		t.Helper()
+		b, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "/api/grafana/log-processors/preview", bytes.NewReader(b))
+		rec := httptest.NewRecorder()
+		app.previewLogProcessors(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+
+	// 1. splitLines=true 多行纯文本 -> filter_rows(drop) -> dedupe
+	code, res := callPreview(map[string]any{
+		"sample":     "GET /healthz 200\nERROR order-1 from 10.0.0.1\nERROR order-2 from 10.0.0.2\n",
+		"splitLines": true,
+		"processors": []LogProcessor{
+			{Type: "filter_rows", FilterMode: "drop", Regex: `/healthz`},
+			{Type: "dedupe", Masks: []string{`(?P<order>order-\d+)`}},
+		},
+	})
+	if code != 200 || res["rowCount"] != float64(1) {
+		t.Fatalf("多行按行拆分预览失败：%d %#v", code, res)
+	}
+	steps := res["steps"].([]any)
+	if steps[0].(map[string]any)["rowCount"] != float64(2) || steps[0].(map[string]any)["matched"] != true {
+		t.Fatalf("行过滤步骤结果不符：%#v", steps[0])
+	}
+
+	// 2. 多行 NDJSON 自动识别为多行（无需 splitLines）
+	code, res = callPreview(map[string]any{
+		"sample":     "{\"_msg\":\"a 10.0.0.1\"}\n{\"_msg\":\"a 10.0.0.2\"}",
+		"processors": []LogProcessor{{Type: "dedupe"}},
+	})
+	if code != 200 || res["rowCount"] != float64(1) {
+		t.Fatalf("NDJSON 预览失败：%d %#v", code, res)
+	}
+	if outObj, ok := res["output"].(map[string]any); !ok || outObj["count"] != float64(2) {
+		t.Fatalf("NDJSON 去重归并成 1 个模板时输出应包含 count=2：%#v", res["output"])
+	}
+
+	// 3. 美化缩进的单个 JSON 对象不应被 splitLines=true 拆散
+	code, res = callPreview(map[string]any{
+		"sample":     "{\n  \"_msg\": \"single\"\n}",
+		"splitLines": true,
+		"processors": []LogProcessor{{Type: "keep_fields", Fields: []string{"_msg"}}},
+	})
+	if code != 200 || res["rowCount"] != float64(1) {
+		t.Fatalf("美化单个 JSON 不应被拆散：%d %#v", code, res)
 	}
 }

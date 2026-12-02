@@ -107,6 +107,64 @@ func mapOutput(fields []OutputField, data []byte) ([]byte, error) {
 	return result, nil
 }
 
+// trimMappedOutput 在输出字段映射和处理器执行完成之后按体积预算裁剪结果，
+// 避免原始日志在未精简、未去重前就被提前截断导致 dedupe 失真。
+func trimMappedOutput(data []byte, limitBytes int) ([]byte, bool, error) {
+	if limitBytes <= 0 || len(data) <= limitBytes {
+		return data, false, nil
+	}
+	var top map[string]any
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(&top); err != nil || top == nil {
+		return data, false, err
+	}
+	trimmed := false
+	if next, changed := truncateAnyStrings(top, maxFieldRunesWhenTrimming); changed {
+		if m, ok := next.(map[string]any); ok {
+			top = m
+			trimmed = true
+		}
+	}
+	encoded, err := marshalPlainJSON(top)
+	if err != nil || len(encoded) <= limitBytes {
+		return encoded, trimmed, err
+	}
+	for {
+		ratio := float64(limitBytes) / float64(len(encoded)) * 0.9
+		cut := false
+		for k, v := range top {
+			arr, ok := v.([]any)
+			if !ok || len(arr) <= 1 {
+				continue
+			}
+			keep := max(1, min(int(float64(len(arr))*ratio), len(arr)-1))
+			top[k] = arr[:keep]
+			trimmed, cut = true, true
+		}
+		if !cut {
+			break
+		}
+		encoded, err = marshalPlainJSON(top)
+		if err != nil || len(encoded) <= limitBytes {
+			return encoded, trimmed, err
+		}
+	}
+	for _, maxRunes := range []int{1024, 512, 256, minFieldRunesFloor} {
+		if next, changed := truncateAnyStrings(top, maxRunes); changed {
+			if m, ok := next.(map[string]any); ok {
+				top = m
+				trimmed = true
+				encoded, err = marshalPlainJSON(top)
+				if err != nil || len(encoded) <= limitBytes {
+					return encoded, trimmed, err
+				}
+			}
+		}
+	}
+	return encoded, trimmed, nil
+}
+
 // marshalPlainJSON 不把 < > & 转义成 \u003c 等形式，模板去重的 <IP>、<NUM> 占位符对大模型保持可读。
 func marshalPlainJSON(v any) ([]byte, error) {
 	var buf bytes.Buffer

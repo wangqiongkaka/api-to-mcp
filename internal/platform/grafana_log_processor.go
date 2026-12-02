@@ -1,9 +1,10 @@
 package platform
 
 import (
-	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -32,6 +33,8 @@ type LogProcessor struct {
 	Regex                  string   `json:"regex,omitempty"`
 	Keys                   []string `json:"keys,omitempty"`
 	Fields                 []string `json:"fields,omitempty"`
+	// filter_rows（行过滤）专用：keep（默认）或 drop。
+	FilterMode string `json:"filterMode,omitempty"`
 	// dedupe（模板去重）专用
 	TimeKey     string   `json:"timeKey,omitempty"`
 	TopValues   int      `json:"topValues,omitempty"`
@@ -59,6 +62,10 @@ func normalizeLogProcessors(list []LogProcessor) []LogProcessor {
 		p.SourceKey = strings.TrimSpace(p.SourceKey)
 		p.TargetKey = strings.TrimSpace(p.TargetKey)
 		p.Prefix = strings.TrimSpace(p.Prefix)
+		p.FilterMode = strings.ToLower(strings.TrimSpace(p.FilterMode))
+		if p.Type == "filter_rows" && p.FilterMode == "" {
+			p.FilterMode = "keep"
+		}
 		p.TimeKey = strings.TrimSpace(p.TimeKey)
 		if len(p.Masks) > 0 {
 			masks := make([]string, 0, len(p.Masks))
@@ -147,6 +154,14 @@ func compileDualRegex(pattern string) (*compiledRegex, error) {
 
 func (r *compiledRegex) numSubexp() int {
 	return len(r.names)
+}
+
+func (r *compiledRegex) matchString(text string) bool {
+	if r.std != nil {
+		return r.std.MatchString(text)
+	}
+	matched, err := r.ext.MatchString(text)
+	return err == nil && matched
 }
 
 func (r *compiledRegex) findSubmatch(text string) ([]string, bool) {
@@ -242,6 +257,19 @@ func validateLogProcessors(scope string, list []LogProcessor) error {
 					return fmt.Errorf("%s 第 %d 个字段过滤器存在空或过长的字段名", scope, step)
 				}
 			}
+		case "filter_rows":
+			if len(p.SourceKey) > 128 {
+				return fmt.Errorf("%s 第 %d 个行过滤处理器字段名过长", scope, step)
+			}
+			if p.FilterMode != "" && p.FilterMode != "keep" && p.FilterMode != "drop" {
+				return fmt.Errorf("%s 第 %d 个行过滤处理器模式无效（仅支持 keep 或 drop）", scope, step)
+			}
+			if p.Regex == "" || len(p.Regex) > 4096 {
+				return fmt.Errorf("%s 第 %d 个行过滤处理器请输入不超过 4096 字节的匹配正则", scope, step)
+			}
+			if _, err := compileDualRegex(p.Regex); err != nil {
+				return fmt.Errorf("%s 第 %d 个行过滤处理器表达式语法无效：%v", scope, step, err)
+			}
 		case "dedupe":
 			if len(p.SourceKey) > 128 || len(p.TimeKey) > 128 {
 				return fmt.Errorf("%s 第 %d 个模板去重处理器字段名过长", scope, step)
@@ -253,7 +281,7 @@ func validateLogProcessors(scope string, list []LogProcessor) error {
 				return fmt.Errorf("%s 第 %d 个模板去重处理器：%v", scope, step, err)
 			}
 		default:
-			return fmt.Errorf("%s 第 %d 个数据处理器类型无效：%s（仅支持 json、regex、split_array、keep_fields、drop_fields、dedupe）", scope, step, p.Type)
+			return fmt.Errorf("%s 第 %d 个数据处理器类型无效：%s（仅支持 json、regex、split_array、filter_rows、keep_fields、drop_fields、dedupe）", scope, step, p.Type)
 		}
 	}
 	return nil
@@ -292,6 +320,12 @@ func compileLogProcessors(list []LogProcessor) ([]compiledLogProcessor, error) {
 			for _, f := range p.Fields {
 				item.fieldSet[f] = true
 			}
+		case "filter_rows":
+			re, err := compileDualRegex(p.Regex)
+			if err != nil {
+				return nil, err
+			}
+			item.re = re
 		case "dedupe":
 			masker, err := compileDedupeMasker(p.Masks)
 			if err != nil {
@@ -440,6 +474,22 @@ func (c compiledLogProcessor) applyRows(rows []map[string]any) ([]map[string]any
 	p := c.spec
 	if p.Type == "dedupe" {
 		return c.dedupeRows(rows), len(rows) > 0
+	}
+	if p.Type == "filter_rows" {
+		drop := p.FilterMode == "drop"
+		out := make([]map[string]any, 0, len(rows))
+		hits := 0
+		for _, row := range rows {
+			_, raw, exists := resolveLogSourceKey(row, p.SourceKey)
+			matched := exists && raw != nil && c.re.matchString(valueText(raw))
+			if matched {
+				hits++
+			}
+			if (drop && !matched) || (!drop && matched) {
+				out = append(out, cloneRow(row))
+			}
+		}
+		return out, hits > 0
 	}
 	if p.Type != "split_array" {
 		out := make([]map[string]any, len(rows))
@@ -591,10 +641,114 @@ type logProcessorPreviewStep struct {
 	Output   any    `json:"output"`
 }
 
+const maxPreviewRows = 50
+
+func objectRowMatchesHint(obj map[string]any, compiled []compiledLogProcessor) bool {
+	if len(compiled) == 0 {
+		return true
+	}
+	first := compiled[0].spec
+	if first.SourceKey != "" {
+		_, ok := obj[first.SourceKey]
+		return ok
+	}
+	if first.Type == "keep_fields" || first.Type == "drop_fields" || first.Type == "filter_rows" {
+		return true
+	}
+	for _, candidate := range autoLogSourceKeys {
+		if _, ok := obj[candidate]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func parsePreviewRows(sample, sourceKey string, compiled []compiledLogProcessor, splitLines bool) []map[string]any {
+	trimmed := strings.TrimSpace(sample)
+	if strings.HasPrefix(trimmed, "[") {
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		dec.UseNumber()
+		var arr []any
+		if err := dec.Decode(&arr); err == nil && len(arr) > 0 {
+			limit := min(len(arr), maxPreviewRows)
+			rows := make([]map[string]any, 0, limit)
+			for _, item := range arr[:limit] {
+				if obj, ok := item.(map[string]any); ok {
+					rows = append(rows, obj)
+				} else {
+					rows = append(rows, map[string]any{sourceKey: item})
+				}
+			}
+			return rows
+		}
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		dec.UseNumber()
+		var obj map[string]any
+		if err := dec.Decode(&obj); err == nil && obj != nil {
+			// 确保整段输入仅包含这一个 JSON 对象（区别于多行 NDJSON）。
+			var extra any
+			if errors.Is(dec.Decode(&extra), io.EOF) {
+				if objectRowMatchesHint(obj, compiled) {
+					return []map[string]any{obj}
+				}
+				return []map[string]any{{sourceKey: sample}}
+			}
+		}
+		// 可能是多行 NDJSON
+		if strings.Contains(trimmed, "\n") {
+			lines := strings.Split(trimmed, "\n")
+			rows := make([]map[string]any, 0, min(len(lines), maxPreviewRows))
+			allJSON := true
+			for _, line := range lines {
+				line = strings.TrimSpace(line)
+				if line == "" {
+					continue
+				}
+				if !strings.HasPrefix(line, "{") {
+					allJSON = false
+					break
+				}
+				d := json.NewDecoder(strings.NewReader(line))
+				d.UseNumber()
+				var item map[string]any
+				if err := d.Decode(&item); err != nil || item == nil {
+					allJSON = false
+					break
+				}
+				if len(rows) < maxPreviewRows {
+					rows = append(rows, item)
+				}
+			}
+			if allJSON && len(rows) > 0 {
+				return rows
+			}
+		}
+	}
+	if splitLines && strings.Contains(sample, "\n") {
+		var rows []map[string]any
+		for _, line := range strings.Split(sample, "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			rows = append(rows, map[string]any{sourceKey: strings.TrimRight(line, "\r")})
+			if len(rows) >= maxPreviewRows {
+				break
+			}
+		}
+		if len(rows) > 0 {
+			return rows
+		}
+	}
+	return []map[string]any{{sourceKey: sample}}
+}
+
 func (a *App) previewLogProcessors(w http.ResponseWriter, r *http.Request) {
 	var input struct {
 		Sample     string         `json:"sample"`
 		SourceKey  string         `json:"sourceKey"`
+		SplitLines bool           `json:"splitLines"`
 		Processors []LogProcessor `json:"processors"`
 	}
 	if !decode(w, r, &input) {
@@ -604,8 +758,8 @@ func (a *App) previewLogProcessors(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "请输入一条日志样例用于验证")
 		return
 	}
-	if len(input.Sample) > 65536 {
-		fail(w, 400, "日志样例不能超过 65536 字节")
+	if len(input.Sample) > 131072 {
+		fail(w, 400, "日志样例不能超过 131072 字节")
 		return
 	}
 	compiled, err := compileLogProcessors(input.Processors)
@@ -613,7 +767,6 @@ func (a *App) previewLogProcessors(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err.Error())
 		return
 	}
-	// 不带处理器时直接返回样例本身，供前端字段表列出原始字段。
 	var first LogProcessor
 	if len(compiled) > 0 {
 		first = compiled[0].spec
@@ -626,35 +779,13 @@ func (a *App) previewLogProcessors(w http.ResponseWriter, r *http.Request) {
 		sourceKey = "content"
 	}
 
-	var initialRow map[string]any
-	trimmed := strings.TrimSpace(input.Sample)
-	if strings.HasPrefix(trimmed, "{") {
-		dec := json.NewDecoder(bytes.NewReader([]byte(trimmed)))
-		dec.UseNumber()
-		var obj map[string]any
-		if err := dec.Decode(&obj); err == nil && obj != nil {
-			firstKey := first.SourceKey
-			if firstKey != "" {
-				if _, ok := obj[firstKey]; ok {
-					initialRow = obj
-				}
-			} else if len(compiled) == 0 || first.Type == "keep_fields" || first.Type == "drop_fields" {
-				initialRow = obj
-			} else {
-				for _, candidate := range autoLogSourceKeys {
-					if _, ok := obj[candidate]; ok {
-						initialRow = obj
-						break
-					}
-				}
-			}
-		}
+	current := cloneRows(parsePreviewRows(input.Sample, sourceKey, compiled, input.SplitLines))
+	var previewInput any
+	if len(current) == 1 {
+		previewInput = cloneRow(current[0])
+	} else {
+		previewInput = cloneRows(current)
 	}
-	if initialRow == nil {
-		initialRow = map[string]any{sourceKey: input.Sample}
-	}
-
-	current := []map[string]any{cloneRow(initialRow)}
 	steps := make([]logProcessorPreviewStep, 0, len(compiled))
 	for i, proc := range compiled {
 		var matched bool
@@ -668,7 +799,7 @@ func (a *App) previewLogProcessors(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	writeJSON(w, 200, map[string]any{
-		"input":    initialRow,
+		"input":    previewInput,
 		"rowCount": len(current),
 		"output":   previewOutputValue(current),
 		"steps":    steps,

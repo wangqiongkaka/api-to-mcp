@@ -8,6 +8,7 @@ const props = defineProps<{
   modelValue?: LogProcessor[];
   scopeLabel: string;
   sampleHint?: string;
+  samplesHint?: { text: string; splitLines: boolean; count: number };
   disabled?: boolean;
 }>();
 
@@ -19,6 +20,7 @@ const typeLabels: Record<LogProcessorType, string> = {
   regex: "正则解析",
   json: "JSON 解析",
   split_array: "拆分数组",
+  filter_rows: "行过滤",
   keep_fields: "保留字段",
   drop_fields: "剔除字段",
   dedupe: "模板去重",
@@ -32,10 +34,11 @@ const vValidity = {
 
 const processors = computed(() => props.modelValue ?? []);
 const sample = ref("");
+const splitLines = ref(false);
 const previewBusy = ref(false);
 const previewError = ref("");
 const previewResult = ref<{
-  input: Record<string, unknown>;
+  input: unknown;
   rowCount?: number;
   output: unknown;
   steps: Array<{
@@ -95,8 +98,15 @@ function fillHelperFromDebug(index: number) {
 }
 
 function fillPreviewFromDebug() {
+  if (props.samplesHint?.text && props.samplesHint.count > 1) {
+    sample.value = props.samplesHint.text;
+    splitLines.value = props.samplesHint.splitLines;
+    previewError.value = "";
+    return;
+  }
   if (!props.sampleHint) return;
   sample.value = props.sampleHint;
+  splitLines.value = false;
   previewError.value = "";
 }
 
@@ -183,6 +193,9 @@ function updateList(next: LogProcessor[]) {
 function newProcessor(type: LogProcessorType): LogProcessor {
   if (type === "dedupe") {
     return { type: "dedupe", sourceKey: "", timeKey: "", masks: [] };
+  }
+  if (type === "filter_rows") {
+    return { type: "filter_rows", filterMode: "keep", sourceKey: "", regex: "" };
   }
   return type === "json"
       ? {
@@ -304,6 +317,7 @@ async function runPreviewWith(list: LogProcessor[], sampleText: string) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         sample: sampleText,
+        splitLines: splitLines.value,
         processors: list,
       }),
     });
@@ -353,7 +367,7 @@ async function buildFieldTable() {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sample: sample.value, processors: parsing }),
+      body: JSON.stringify({ sample: sample.value, splitLines: splitLines.value, processors: parsing }),
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || `生成字段表失败（${response.status}）`);
@@ -460,6 +474,12 @@ function setDedupeTarget(name: string) {
             :disabled="processors.length >= 10"
             @click="addProcessor('split_array')"
           >＋ 拆分数组</button>
+          <button
+            type="button"
+            class="button small"
+            :disabled="processors.length >= 10"
+            @click="addProcessor('filter_rows')"
+          >＋ 行过滤</button>
           <button
             type="button"
             class="button small"
@@ -804,6 +824,45 @@ function setDedupeTarget(name: string) {
             </div>
           </template>
 
+          <template v-else-if="p.type === 'filter_rows'">
+            <div class="log-processor-grid two-col">
+              <label>
+                过滤方式
+                <select
+                  :value="p.filterMode ?? 'keep'"
+                  :aria-label="`${scopeLabel} 处理器 ${idx + 1} 过滤方式`"
+                  @change="patchProcessor(idx, { filterMode: ($event.target as HTMLSelectElement).value as 'keep' | 'drop' })"
+                >
+                  <option value="keep">仅保留匹配行</option>
+                  <option value="drop">丢弃匹配行</option>
+                </select>
+              </label>
+              <label>
+                匹配字段（选填）
+                <input
+                  :value="p.sourceKey ?? ''"
+                  maxlength="128"
+                  :aria-label="`${scopeLabel} 处理器 ${idx + 1} 匹配字段`"
+                  placeholder="留空自动识别 _msg / Line / content"
+                  @input="patchProcessor(idx, { sourceKey: ($event.target as HTMLInputElement).value })"
+                />
+              </label>
+            </div>
+            <label>
+              匹配规则（正则或关键词，支持前瞻/后顾断言）
+              <input
+                class="code-input"
+                required
+                maxlength="4096"
+                spellcheck="false"
+                :value="p.regex ?? ''"
+                :aria-label="`${scopeLabel} 处理器 ${idx + 1} 匹配正则`"
+                placeholder="例如：(?i)\b(?:error|fatal|exception)\b 或 /healthz"
+                @input="patchProcessor(idx, { regex: ($event.target as HTMLInputElement).value })"
+              />
+            </label>
+          </template>
+
           <template v-else-if="p.type === 'dedupe'">
             <div class="log-processor-grid">
               <label>
@@ -867,19 +926,19 @@ function setDedupeTarget(name: string) {
               </label>
             </div>
             <label>
-              自定义遮蔽规则（选填，每行一条正则，匹配内容替换为 &lt;VAR&gt;）
+              自定义遮蔽规则（选填，每行一条正则；可用 (?P&lt;名称&gt;...) 自定义占位符名）
               <textarea
                 rows="2"
                 spellcheck="false"
                 class="code-input"
                 :value="(p.masks ?? []).join('\n')"
                 :aria-label="`${scopeLabel} 处理器 ${idx + 1} 自定义遮蔽规则`"
-                placeholder="例如：order-\d+&#10;user \w+"
+                placeholder="例如：(?P<order>order-\d+)&#10;user \w+"
                 @input="patchProcessor(idx, { masks: ($event.target as HTMLTextAreaElement).value.split(/\r?\n/) })"
               />
             </label>
             <p class="field-help">
-              内置遮蔽：时间、UUID、IP、十六进制串和数字。只统计本次返回的行，结果的 totalRows 注明统计基数；超过上限的模板合并为一行。
+              内置遮蔽：时间、UUID、K8s Pod 名、IP、十六进制串和数字。超上限时优先保留含错误关键词的模板；仅统计本次返回的行（totalRows 注明基数）。
             </p>
           </template>
 
@@ -900,14 +959,22 @@ function setDedupeTarget(name: string) {
 
       <div v-if="processors.length" class="log-processor-preview">
         <div class="url-heading">
-          <label :for="`log-sample-${scopeLabel}`">单条样例验证（在线分步调试）</label>
+          <label :for="`log-sample-${scopeLabel}`">样例验证（支持单条、多行文本或 JSON 数组 / NDJSON）</label>
           <div class="button-row">
+            <label class="check-label compact-check">
+              <input
+                v-model="splitLines"
+                type="checkbox"
+                :aria-label="`${scopeLabel} 按行拆为多条`"
+              />
+              按行拆为多条
+            </label>
             <button
-              v-if="sampleHint"
+              v-if="sampleHint || (samplesHint && samplesHint.count > 0)"
               type="button"
               class="text-button"
               @click="fillPreviewFromDebug"
-            >填入调试样例</button>
+            >{{ samplesHint && samplesHint.count > 1 ? `填入调试样例（${samplesHint.count} 条）` : "填入调试样例" }}</button>
             <button
               type="button"
               class="button small"
@@ -933,7 +1000,7 @@ function setDedupeTarget(name: string) {
           spellcheck="false"
           class="code-input"
           :aria-label="`${scopeLabel} 日志样例`"
-          placeholder='粘贴一条原始文本或单行 JSON，或点击上方「填入调试样例」'
+          placeholder='粘贴一条或多条日志（或 JSON 数组 / NDJSON），或点击上方「填入调试样例」'
         />
         <div v-if="fieldTableError" class="alert error" role="alert">{{ fieldTableError }}</div>
         <div v-if="fieldTableWarning" class="alert warning" role="status">{{ fieldTableWarning }}</div>
@@ -987,6 +1054,7 @@ function setDedupeTarget(name: string) {
             >
               #{{ s.index + 1 }} {{ typeLabels[s.type] }} ·
               {{ s.type === "split_array" && s.matched ? `拆出 ${s.rowCount ?? 0} 行`
+                : s.type === "filter_rows" && s.matched ? `保留 ${s.rowCount ?? 0} 行`
                 : s.type === "dedupe" && s.matched ? `归并为 ${s.rowCount ?? 0} 个模板`
                 : s.matched ? "已匹配" : "未匹配" }}
             </span>

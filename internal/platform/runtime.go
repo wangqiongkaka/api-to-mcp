@@ -96,16 +96,27 @@ func (a *App) executeWithRaw(ctx context.Context, d Definition, args map[string]
 		return result, fmt.Errorf("上游响应超过 2 MiB 限制")
 	}
 	result = CallResult{StatusCode: response.StatusCode, ContentType: response.Header.Get("Content-Type"), DurationMS: time.Since(start).Milliseconds()}
+	maxResultKiB := 0
+	if d.isGrafana() && d.Grafana != nil {
+		maxResultKiB = d.Grafana.MaxResultKiB
+	}
+	if maxResultKiB <= 0 {
+		maxResultKiB = grafanaDefaultMaxResultKiB
+	}
 	if d.isGrafana() && response.StatusCode >= 200 && response.StatusCode < 300 {
 		if includeRaw {
 			result.RawBody = string(data)
 		}
 		var queries []GrafanaQuery
-		maxResultKiB := 0
+		rawKiB := maxResultKiB
 		if d.Grafana != nil {
-			queries, maxResultKiB = d.Grafana.Queries, d.Grafana.MaxResultKiB
+			queries = d.Grafana.Queries
 		}
-		formatted, err := formatGrafanaResponse(resolvedFrom, resolvedTo, queries, maxResultKiB, data)
+		// 配置了 OutputField 时先保留全量行给处理器和 dedupe，再按体积预算裁剪映射结果。
+		if len(d.OutputFields) > 0 {
+			rawKiB = -1
+		}
+		formatted, err := formatGrafanaResponse(resolvedFrom, resolvedTo, queries, rawKiB, data)
 		if err != nil {
 			return result, fmt.Errorf("解析 Grafana 响应失败")
 		}
@@ -117,6 +128,17 @@ func (a *App) executeWithRaw(ctx context.Context, d Definition, args map[string]
 		data, err = mapOutput(d.OutputFields, data)
 		if err != nil {
 			return result, err
+		}
+		if d.isGrafana() {
+			if trimmed, wasTrimmed, trimErr := trimMappedOutput(data, maxResultKiB<<10); trimErr == nil && wasTrimmed {
+				data = trimmed
+				advice := "输出大小已达上限，已裁剪部分内容" + grafanaTruncateAdvice
+				if result.Hint != "" {
+					result.Hint += "\n" + advice
+				} else {
+					result.Hint = advice
+				}
+			}
 		}
 		result.ContentType = "application/json"
 		result.OutputMapped = true

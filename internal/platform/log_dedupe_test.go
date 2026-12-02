@@ -139,3 +139,48 @@ func TestMapOutputDedupeOnResponseArray(t *testing.T) {
 		t.Fatalf("上游 IP 分布不符：%s", out)
 	}
 }
+
+func TestDedupePodNamedMasksTailErrorsAndSampleTruncate(t *testing.T) {
+	// 1. K8s Pod 随机后缀遮蔽（纯字母假 Pod 不误伤） + 多个带相同组名的自定义遮蔽规则
+	m, err := compileDedupeMasker([]string{`(?P<order>order-\d+)`, `(?P<order>ord-[a-z]+)`})
+	if err != nil {
+		t.Fatalf("同名自定义捕获组不应引起合并正则冲突：%v", err)
+	}
+	got, names, _ := m.mask("pod order-svc-7d9f8c6b5-xkqpr failed on order-42 and my-svc-abcdefgh-abcde")
+	want := "pod <POD> failed on <order> and my-svc-abcdefgh-abcde"
+	if got != want {
+		t.Fatalf("Pod 与命名遮蔽不符：got=%q want=%q", got, want)
+	}
+	if len(names) != 2 || names[0] != "<POD>" || names[1] != "<order>" {
+		t.Fatalf("变量名统计应使用自定义命名：%#v", names)
+	}
+
+	// 2. 超过 maxPatterns 时保底保留尾部 ERROR/panic 模板，且 samples 超长字段被截断
+	longDetail := "start-marker " + strings.Repeat("x", 3000) + " end-marker"
+	rows := []map[string]any{
+		{"_msg": "info ping"}, {"_msg": "info ping"}, {"_msg": "info ping"},
+		{"_msg": "info healthz"}, {"_msg": "info healthz"}, {"_msg": "info healthz"},
+		{"_msg": "info metrics"}, {"_msg": "info metrics"}, {"_msg": "info metrics"},
+		{"_msg": "info sync"}, {"_msg": "info sync"}, {"_msg": "info sync"},
+		{"_msg": "info cleanup"}, {"_msg": "info cleanup"}, {"_msg": "info cleanup"},
+		{"_msg": "fatal panic oom on order-svc-7d9f8c6b5-xkqpr", "detail": longDetail},
+	}
+	res := applyLogProcessorsToRows(rows, []LogProcessor{{Type: "dedupe", MaxPatterns: 5}})
+	var patterns []string
+	var errSample map[string]any
+	for _, item := range res {
+		p := item["pattern"].(string)
+		patterns = append(patterns, p)
+		if strings.Contains(p, "fatal panic") {
+			errSample = item["samples"].([]map[string]any)[0]
+		}
+	}
+	joined := strings.Join(patterns, "\n")
+	if !strings.Contains(joined, "fatal panic oom on <POD>") || !strings.Contains(joined, "其余 1 种模板，已省略") {
+		t.Fatalf("罕见 ERROR 模板应保底保留：%s", joined)
+	}
+	detail, _ := errSample["detail"].(string)
+	if !strings.Contains(detail, "start-marker") || !strings.Contains(detail, "end-marker") || !strings.Contains(detail, "...[已省略") {
+		t.Fatalf("sample 超长字段应被截断保留头尾：%q", detail)
+	}
+}

@@ -29,7 +29,7 @@ import {
   grafanaSpecOf,
   podExample,
 } from "./types";
-import { extractPointerSample, responsePaths } from "./outputPaths";
+import { extractPointerSample, extractPointerSamples, responsePaths } from "./outputPaths";
 
 const user = ref<User | null>(null);
 const loading = ref(true);
@@ -120,7 +120,7 @@ const grafanaParameterTypes: Record<"string" | "boolean" | "integer" | "number" 
   boolean: "布尔值",
   integer: "整数",
   number: "数值",
-  // 仅能写在 Prometheus/Loki 的 =~ / !~ 正则匹配引号内，后端展开为 (?:a|b)
+  // 支持 Prometheus/Loki 正则（=~ "{{参数}}"）、SQL IN ({{参数}})、VictoriaLogs in({{参数}}) 及 ES :({{参数}})
   array: "数组",
 };
 const isGrafanaEditor = computed(() => editor.value?.kind === "grafana");
@@ -855,6 +855,13 @@ function removeOutputField(index: number) {
 function sampleForOutputField(field: { source: "response" | "fixed"; value: string }) {
   if (field.source !== "response" || !successfulResponse.value || !result.value) return "";
   return extractPointerSample(result.value.body, field.value);
+}
+
+function samplesForOutputField(field: { source: "response" | "fixed"; value: string }) {
+  if (field.source !== "response" || !successfulResponse.value || !result.value) {
+    return { text: "", splitLines: false, count: 0 };
+  }
+  return extractPointerSamples(result.value.body, field.value);
 }
 
 function extractQuery() {
@@ -2204,7 +2211,7 @@ onUnmounted(() => {
                     <div class="parameter-heading">
                       <div class="group-title">
                         <h2>变量参数映射</h2>
-                        <HelpHint label="变量参数说明" text="对应查询语句中的 {{变量}} 占位符（from / to / maxLines 已内置）。可配置由客户端填写或固定值，勾选筛选参数表示至少填写一项。" />
+                        <HelpHint label="变量参数说明" text="对应查询语句中的 {{变量}} 占位符（from / to / maxLines 已内置）。数组参数支持 Prometheus/Loki 正则（=~ &quot;{{参数}}&quot;）、SQL（IN ({{参数}})）、VictoriaLogs（in({{参数}})）与 ES（:({{参数}})）。" />
                       </div>
                       <button type="button" class="button small" @click="addParameter()">
                         ＋ 添加参数
@@ -2563,6 +2570,7 @@ onUnmounted(() => {
                         v-model="field.processors"
                         :scope-label="field.name || `输出字段 ${index + 1}`"
                         :sample-hint="sampleForOutputField(field)"
+                        :samples-hint="samplesForOutputField(field)"
                         :disabled="published || saving"
                       />
                     </div>

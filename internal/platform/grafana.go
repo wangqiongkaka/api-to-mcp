@@ -1033,10 +1033,10 @@ func formatGrafanaValue(fieldType string, v any) any {
 	switch n := v.(type) {
 	case json.Number:
 		if ms, err := n.Int64(); err == nil {
-			return time.UnixMilli(ms).UTC().Format(time.RFC3339Nano)
+			return time.UnixMilli(ms).In(metricsTimeZone).Format(time.RFC3339Nano)
 		}
 	case float64:
-		return time.UnixMilli(int64(n)).UTC().Format(time.RFC3339Nano)
+		return time.UnixMilli(int64(n)).In(metricsTimeZone).Format(time.RFC3339Nano)
 	}
 	return v
 }
@@ -1046,7 +1046,71 @@ const (
 	grafanaDefaultMaxResultKiB = 128
 	grafanaMaxRawMiB           = 16
 	grafanaTruncateAdvice      = "，请缩小时间范围、增加过滤条件，或改用聚合查询统计总量"
+	maxFieldRunesWhenTrimming  = 2048
+	minFieldRunesFloor         = 128
 )
+
+// truncateLongText 按 rune 截断超长文本，保留前 70% 与后 30%（适合异常堆栈保留开头错误与末尾根因）。
+func truncateLongText(s string, maxRunes int) (string, bool) {
+	if maxRunes < 32 {
+		maxRunes = 32
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s, false
+	}
+	head := maxRunes * 7 / 10
+	tail := maxRunes - head
+	omitted := len(runes) - head - tail
+	return fmt.Sprintf("%s\n...[已省略 %d 字符]...\n%s", string(runes[:head]), omitted, string(runes[len(runes)-tail:])), true
+}
+
+func truncateRowStrings(row map[string]any, maxRunes int) (map[string]any, bool) {
+	changed := false
+	out := make(map[string]any, len(row))
+	for k, v := range row {
+		if s, ok := v.(string); ok {
+			if next, trimmed := truncateLongText(s, maxRunes); trimmed {
+				out[k] = next
+				changed = true
+				continue
+			}
+		}
+		out[k] = v
+	}
+	return out, changed
+}
+
+func truncateAnyStrings(v any, maxRunes int) (any, bool) {
+	switch node := v.(type) {
+	case string:
+		return truncateLongText(node, maxRunes)
+	case []any:
+		changed := false
+		out := make([]any, len(node))
+		for i, item := range node {
+			next, trimmed := truncateAnyStrings(item, maxRunes)
+			if trimmed {
+				changed = true
+			}
+			out[i] = next
+		}
+		return out, changed
+	case map[string]any:
+		changed := false
+		out := make(map[string]any, len(node))
+		for k, item := range node {
+			next, trimmed := truncateAnyStrings(item, maxRunes)
+			if trimmed {
+				changed = true
+			}
+			out[k] = next
+		}
+		return out, changed
+	default:
+		return v, false
+	}
+}
 
 // rowsCapped 判断日志查询的原始行数是否达到配置的条数上限（达到即视为可能被截断）。
 func (q GrafanaQuery) rowsCapped(rawRows int) bool {
@@ -1068,9 +1132,10 @@ func (e *formattedGrafanaEntry) markTruncated() {
 	}
 }
 
-// trimGrafanaRows 在各帧行数据合计超过 limit 字节时按比例裁掉末尾的行；时序帧已由 LTTB 限点，不计入也不裁剪。
+// trimGrafanaRows 在各帧行数据合计超过 limit 字节时优先截断超长字段并按比例裁掉末尾的行；
+// 哪怕单条就超限也至少保底保留 1 行（逐级缩短字符串字段），绝不把非空日志裁成 0 行。时序帧已由 LTTB 限点，不计入也不裁剪。
 func trimGrafanaRows(out *formattedGrafanaResponse, limit int) {
-	for {
+	calcTotal := func() int {
 		total := 0
 		for _, entry := range out.Results {
 			for _, f := range entry.Frames {
@@ -1080,6 +1145,42 @@ func trimGrafanaRows(out *formattedGrafanaResponse, limit int) {
 				}
 			}
 		}
+		return total
+	}
+	shrinkFields := func(maxRunes int) bool {
+		anyChanged := false
+		for ref, entry := range out.Results {
+			entryChanged := false
+			for i := range entry.Frames {
+				f := &entry.Frames[i]
+				if f.Rows == nil || len(*f.Rows) == 0 {
+					continue
+				}
+				for rIdx, row := range *f.Rows {
+					if next, trimmed := truncateRowStrings(row, maxRunes); trimmed {
+						(*f.Rows)[rIdx] = next
+						entryChanged, anyChanged = true, true
+					}
+				}
+			}
+			if entryChanged {
+				entry.sizeCapped = true
+				entry.markTruncated()
+				out.Results[ref] = entry
+			}
+		}
+		return anyChanged
+	}
+
+	if calcTotal() <= limit {
+		return
+	}
+	// 先截断超长的异常堆栈/JSON 字符串字段，避免单行过长把整份结果拖垮。
+	shrinkFields(maxFieldRunesWhenTrimming)
+
+	runeFloor := maxFieldRunesWhenTrimming
+	for {
+		total := calcTotal()
 		if total <= limit {
 			return
 		}
@@ -1088,11 +1189,11 @@ func trimGrafanaRows(out *formattedGrafanaResponse, limit int) {
 		for ref, entry := range out.Results {
 			for i := range entry.Frames {
 				f := &entry.Frames[i]
-				if f.Rows == nil || len(*f.Rows) == 0 {
+				if f.Rows == nil || len(*f.Rows) <= 1 {
 					continue
 				}
 				n := len(*f.Rows)
-				keep := min(int(float64(n)*ratio), n-1)
+				keep := max(1, min(int(float64(n)*ratio), n-1))
 				*f.Rows = (*f.Rows)[:keep]
 				if f.RowCount != nil {
 					*f.RowCount = keep
@@ -1104,7 +1205,15 @@ func trimGrafanaRows(out *formattedGrafanaResponse, limit int) {
 			}
 			out.Results[ref] = entry
 		}
-		if !cut {
+		if cut {
+			continue
+		}
+		// 所有非空帧均已保底只剩 1 行但仍超限：逐步缩减字符串字段长度，直到下限。
+		if runeFloor <= minFieldRunesFloor {
+			return
+		}
+		runeFloor = max(minFieldRunesFloor, runeFloor/2)
+		if !shrinkFields(runeFloor) && runeFloor <= minFieldRunesFloor {
 			return
 		}
 	}
@@ -1243,10 +1352,12 @@ func formatGrafanaResponse(from, to string, queries []GrafanaQuery, maxResultKiB
 		}
 		out.Results[refID] = entry
 	}
-	if maxResultKiB <= 0 {
+	if maxResultKiB == 0 {
 		maxResultKiB = grafanaDefaultMaxResultKiB
 	}
-	trimGrafanaRows(&out, maxResultKiB<<10)
+	if maxResultKiB > 0 {
+		trimGrafanaRows(&out, maxResultKiB<<10)
+	}
 	return json.Marshal(out)
 }
 

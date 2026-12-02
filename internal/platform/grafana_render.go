@@ -12,9 +12,16 @@ import (
 type grafanaRenderValue struct {
 	text    string
 	trusted bool
-	// list 为数组参数的元素；isList 为 true 时只能写在正则匹配（如 =~ "..."）的引号内。
+	// list 为数组参数的元素；isList 为 true 时只能在正则匹配引号内（=~ "..."）或列表语法（如 IN ({{...}})）中展开。
 	list   []string
 	isList bool
+}
+
+type listArraySyntax struct {
+	prefix *regexp.Regexp
+	quote  byte
+	sep    string
+	hint   string
 }
 
 type quoteEscape int
@@ -31,10 +38,11 @@ type grafanaDialect struct {
 	quotes        map[byte]quoteEscape
 	lineComments  []string
 	blockComments bool
-	postgresE     bool     // E'...' 字符串支持反斜杠转义
-	luceneEscape  bool     // 引号外再转义 Lucene 保留字符
-	numericOnly   bool     // SQL 中引号外的单词会被当作列名，客户端值只允许数字
-	regexOps      []string // 紧挨在引号前、表示正则匹配的运算符（如 =~）；数组参数只能写在这类引号内
+	postgresE     bool             // E'...' 字符串支持反斜杠转义
+	luceneEscape  bool             // 引号外再转义 Lucene 保留字符
+	numericOnly   bool             // SQL 中引号外的单词会被当作列名，客户端值只允许数字
+	regexOps      []string         // 紧挨在引号前、表示正则匹配的运算符（如 =~）；数组参数可写在这类引号内
+	listArray     *listArraySyntax // 引号外列表型数组语法（如 SQL IN ({{...}})、VL in({{...}})、ES :({{...}})）
 }
 
 var (
@@ -42,6 +50,9 @@ var (
 	unquotedSafeValue   = regexp.MustCompile(`^[A-Za-z0-9_.:+-]*$`)
 	unquotedNumber      = regexp.MustCompile(`^(?:-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)?$`)
 	luceneReservedChars = strings.NewReplacer("+", `\+`, "-", `\-`, ":", `\:`)
+	sqlArrayPrefix      = regexp.MustCompile(`(?i)\bIN\s*\($`)
+	vlArrayPrefix       = regexp.MustCompile(`(?i)(?:^|[\s:!(])in\s*\($`)
+	esArrayPrefix       = regexp.MustCompile(`:\s*\($`)
 )
 
 // resolveOptionalSegments 处理可选片段 [[...]]：片段内引用的参数全部未填时整段删除，否则只去掉方括号。
@@ -163,10 +174,15 @@ func renderGrafanaExpr(expr, dsType, refID string, values map[string]grafanaRend
 				var err error
 				switch {
 				case v.isList:
-					if st.quote == 0 || st.inLine || st.inBlock || !quoteRegex {
-						err = arrayPlacementError(d)
-					} else {
+					switch {
+					case st.quote != 0 && !st.inLine && !st.inBlock && quoteRegex:
 						text, err = escapeQuoted(regexAlternation(v.list), st.quote, st.kind)
+					case st.quote == 0 && !st.inLine && !st.inBlock && d.listArray != nil &&
+						d.listArray.prefix.MatchString(strings.TrimRight(out.String(), " \t\r\n")) &&
+						strings.HasPrefix(strings.TrimLeft(expr[i+len(m[0]):], " \t\r\n"), ")"):
+						text, err = formatListArray(v.list, d.listArray, d.quotes[d.listArray.quote])
+					default:
+						err = arrayPlacementError(d)
 					}
 				case st.quote != 0 && !st.inLine && !st.inBlock:
 					text, err = escapeQuoted(v.text, st.quote, st.kind)
@@ -237,9 +253,29 @@ func regexAlternation(items []string) string {
 	return "(?:" + strings.Join(quoted, "|") + ")"
 }
 
+func formatListArray(items []string, syntax *listArraySyntax, kind quoteEscape) (string, error) {
+	q := string(syntax.quote)
+	parts := make([]string, len(items))
+	for i, item := range items {
+		escaped, err := escapeQuoted(item, syntax.quote, kind)
+		if err != nil {
+			return "", err
+		}
+		parts[i] = q + escaped + q
+	}
+	return strings.Join(parts, syntax.sep), nil
+}
+
 func arrayPlacementError(d grafanaDialect) error {
-	if len(d.regexOps) == 0 {
+	var hints []string
+	if len(d.regexOps) > 0 {
+		hints = append(hints, fmt.Sprintf("写在 %s 正则匹配的引号内（如 label%s\"{{参数}}\"）", strings.Join(d.regexOps, "、"), d.regexOps[0]))
+	}
+	if d.listArray != nil {
+		hints = append(hints, "写在 "+d.listArray.hint+" 中")
+	}
+	if len(hints) == 0 {
 		return fmt.Errorf("是数组，所在数据源暂不支持数组参数")
 	}
-	return fmt.Errorf("是数组，只能写在 %s 正则匹配的引号内，如 label%s\"{{参数}}\"", strings.Join(d.regexOps, "、"), d.regexOps[0])
+	return fmt.Errorf("是数组，只能%s", strings.Join(hints, "，或"))
 }

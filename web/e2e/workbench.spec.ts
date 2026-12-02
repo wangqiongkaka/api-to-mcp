@@ -849,3 +849,86 @@ test("SQL 日志查询须使用 {{maxLines}} 限制条数并触发截断提示",
   await page.screenshot({ path: testInfo.outputPath("sql-logs-maxlines.png"), fullPage: true });
   expect(consoleErrors).toEqual([]);
 });
+
+test("日志增强：SQL/VL 数组参数与行过滤、多行去重预览", async ({ page }, testInfo) => {
+  const consoleErrors: string[] = [];
+  page.on("pageerror", (error) => consoleErrors.push(error.message));
+
+  await page.goto("/");
+  await page.getByLabel("用户名", { exact: true }).fill(envConfig.ADMIN_USERNAME || "admin");
+  await page.getByLabel("密码", { exact: true }).fill(envConfig.ADMIN_PASSWORD!);
+  await page.getByRole("button", { name: "登录工作台" }).click();
+  await expect(page.getByRole("heading", { name: "接口库" })).toBeVisible();
+
+  const connName = `日志增强 ${Date.now()}`;
+  await page.getByRole("button", { name: /Grafana 连接/ }).click();
+  await page.getByRole("button", { name: /新建连接/ }).click();
+  await page.getByLabel("连接名称").fill(connName);
+  await page.getByLabel("Grafana 地址").fill("http://127.0.0.1:8099");
+  await page.getByRole("textbox", { name: /Token/ }).fill("glsa_e2e_token");
+  await page.getByRole("button", { name: "保存连接" }).click();
+  await expect(page.locator("table")).toContainText(connName);
+
+  await page.locator("nav").getByRole("button", { name: /接口库/ }).click();
+  await page.getByRole("button", { name: "新建接口", exact: true }).click();
+  await page.getByRole("group", { name: "工具类型" }).getByRole("button", { name: "Grafana 查询", exact: true }).click();
+
+  await page.getByLabel("工具名称").fill(`log_suite_${Date.now()}`);
+  await page.getByLabel("用途描述").fill("验证多数据源数组参数、东八区时间、行过滤与多行去重预览");
+  await page.getByLabel("Grafana 连接", { exact: true }).selectOption({ label: `${connName}（http://127.0.0.1:8099）` });
+
+  // 查询 A：ClickHouse 日志 + IN 数组参数
+  await page.getByLabel("查询 1 数据源").selectOption("ch-main");
+  await page.getByLabel("查询 A 数据类型").selectOption("logs");
+  await page.getByLabel("查询 A 语句").fill("SELECT * FROM logs WHERE host_ip IN ({{host_ips}}) LIMIT {{maxLines}}");
+
+  // 查询 B：VictoriaLogs + in() 数组参数
+  await page.getByRole("button", { name: /添加查询/ }).click();
+  await page.getByLabel("查询 2 数据源").selectOption("vmlogs-main");
+  await page.getByLabel("查询 B 语句").fill("host:in({{host_ips}})");
+
+  await expect(page.getByLabel("参数 1 名称")).toHaveValue("host_ips");
+  await page.getByLabel("参数 1 类型").selectOption("array");
+  await page.getByRole("button", { name: "保存草稿" }).click();
+  await expect(page.getByRole("button", { name: "发送请求" })).toBeEnabled();
+
+  await page.getByLabel("调试值 host_ips").fill("10.0.0.1\n10.0.0.2");
+  await page.getByRole("button", { name: "发送请求" }).click();
+  await expect(page.getByText("HTTP 200", { exact: true })).toBeVisible();
+  const rawPre = page.locator(".call-result pre").first();
+  await expect(rawPre).toContainText("+08:00");
+  await expect(rawPre).toContainText("SELECT * FROM logs WHERE host_ip IN ('10.0.0.1', '10.0.0.2') LIMIT 100");
+  await expect(rawPre).toContainText('host:in(\\"10.0.0.1\\", \\"10.0.0.2\\")');
+
+  // 配置输出字段：行过滤（丢弃 /healthz） + 模板去重（命名遮蔽 + 内置 K8s Pod 遮蔽）
+  await page.getByRole("button", { name: "＋ 添加输出字段" }).click();
+  await page.getByLabel("输出名称").fill("patterns");
+  await page.getByLabel("响应路径").fill("/results/B/frames/0/rows");
+  await page.getByText("数据处理（JSON / 正则 / 拆数组 / 字段过滤 / 模板去重）").click();
+
+  await page.getByRole("button", { name: "＋ 行过滤" }).click();
+  await page.getByLabel("patterns 处理器 1 过滤方式").selectOption("drop");
+  await page.getByLabel("patterns 处理器 1 匹配正则").fill("/healthz");
+
+  await page.getByRole("button", { name: "＋ 模板去重" }).click();
+  await page.getByLabel("patterns 处理器 2 自定义遮蔽规则").fill("(?P<order>order-\\d+)");
+
+  await page.getByLabel("patterns 按行拆为多条").check();
+  await page.getByLabel("patterns 日志样例").fill([
+    "2026-12-02T01:00:00Z INFO GET /healthz 200",
+    "2026-12-02T01:00:01Z ERROR order-101 timeout on order-svc-7d9f8c6b5-xkqpr",
+    "2026-12-02T01:00:02Z ERROR order-102 timeout on order-svc-7d9f8c6b5-ab34z",
+    "2026-12-02T01:00:03Z ERROR order-103 timeout on order-svc-7d9f8c6b5-mn78k",
+  ].join("\n"));
+
+  await page.getByRole("button", { name: "验证处理效果" }).click();
+  await expect(page.locator(".log-preview-steps")).toContainText("#1 行过滤 · 保留 3 行");
+  await expect(page.locator(".log-preview-steps")).toContainText("#2 模板去重 · 归并为 1 个模板");
+  const previewOut = page.getByLabel("patterns 处理预览结果");
+  await expect(previewOut).toContainText("<order> timeout on <POD>");
+  await expect(previewOut).toContainText('"count": 3');
+  await expect(previewOut).toContainText('"totalRows": 3');
+
+  await page.screenshot({ path: testInfo.outputPath("log-enhancements-preview.png"), fullPage: true });
+  expect(consoleErrors).toEqual([]);
+});

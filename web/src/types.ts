@@ -22,7 +22,7 @@ export interface Parameter {
 
 export type GrafanaDataType = "metrics" | "logs";
 
-export type LogProcessorType = "json" | "regex" | "split_array" | "keep_fields" | "drop_fields" | "dedupe";
+export type LogProcessorType = "json" | "regex" | "split_array" | "filter_rows" | "keep_fields" | "drop_fields" | "dedupe";
 
 export interface LogProcessor {
   type: LogProcessorType;
@@ -36,6 +36,7 @@ export interface LogProcessor {
   regex?: string;
   keys?: string[];
   fields?: string[];
+  filterMode?: "keep" | "drop";
   timeKey?: string;
   topValues?: number;
   samples?: number;

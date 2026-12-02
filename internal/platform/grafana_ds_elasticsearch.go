@@ -20,7 +20,11 @@ var elasticsearchDatasource = grafanaDatasourceSpec{
 	},
 	Options: []string{"maxLines", "timeField"},
 	dialect: func(string) grafanaDialect {
-		return grafanaDialect{quotes: map[byte]quoteEscape{'"': escapeBackslash}, luceneEscape: true}
+		return grafanaDialect{
+			quotes:       map[byte]quoteEscape{'"': escapeBackslash},
+			luceneEscape: true,
+			listArray:    &listArraySyntax{prefix: esArrayPrefix, quote: '"', sep: " OR ", hint: "field:({{参数}})"},
+		}
 	},
 	payload: elasticsearchPayload,
 }
