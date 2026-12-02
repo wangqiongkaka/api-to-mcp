@@ -20,11 +20,26 @@ var autoDedupeTimeKeys = []string{"_time", "Time", "time", "timestamp", "@timest
 var builtinDedupeMasks = []struct{ name, pattern string }{
 	{"DATETIME", `\d{4}[-/]\d{2}[-/]\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?`},
 	{"UUID", `[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`},
+	{"POD", `\b[a-z0-9]+(?:-[a-z0-9]+)*-[0-9a-f]{8,10}-[a-z0-9]{5}\b`},
 	{"DATE", `\d{4}[-/]\d{2}[-/]\d{2}`},
 	{"TIME", `\d{2}:\d{2}:\d{2}(?:[.,]\d+)?`},
 	{"IP", `\d{1,3}(?:\.\d{1,3}){3}`},
 	{"HEX", `\b(?:0[xX][0-9a-fA-F]+|[0-9a-fA-F]{8,})\b`},
 	{"NUM", `\d+(?:\.\d+)?`},
+}
+
+var (
+	namedMaskGroupPrefix = regexp.MustCompile(`\(\?P<([A-Za-z][A-Za-z0-9_]{0,31})>`)
+	allNamedMaskGroups   = regexp.MustCompile(`\(\?P<[A-Za-z_][A-Za-z0-9_]*>`)
+	dedupeErrorPattern   = regexp.MustCompile(`(?i)\b(?:fatal|panic|error|err|exception|traceback|oom|killed|timeout|refused)\b`)
+)
+
+func extractMaskPlaceholder(pattern string) (string, string) {
+	placeholder := "VAR"
+	if m := namedMaskGroupPrefix.FindStringSubmatch(pattern); m != nil {
+		placeholder = m[1]
+	}
+	return placeholder, allNamedMaskGroups.ReplaceAllString(pattern, "(?:")
 }
 
 // 时间类占位符每条都不同，统计 Top N 没有意义（首末时间已单独给出）。
@@ -40,8 +55,9 @@ func compileDedupeMasker(userMasks []string) (*dedupeMasker, error) {
 	parts := make([]string, 0, len(userMasks)+len(builtinDedupeMasks))
 	names := make([]string, 0, cap(parts))
 	for i, m := range userMasks {
-		parts = append(parts, fmt.Sprintf("(?P<zzmask%d>(?:%s))", i, m))
-		names = append(names, "VAR")
+		placeholder, sanitized := extractMaskPlaceholder(m)
+		parts = append(parts, fmt.Sprintf("(?P<zzmask%d>(?:%s))", i, sanitized))
+		names = append(names, placeholder)
 	}
 	for i, m := range builtinDedupeMasks {
 		parts = append(parts, fmt.Sprintf("(?P<zzbuiltin%d>%s)", i, m.pattern))
@@ -95,6 +111,12 @@ func (m *dedupeMasker) mask(text string) (string, []string, []string) {
 			}
 		}
 		value := text[loc[0]:loc[1]]
+		if name == "POD" {
+			parts := strings.Split(value, "-")
+			if len(parts) < 3 || !strings.ContainsAny(parts[len(parts)-2], "0123456789") {
+				continue
+			}
+		}
 		if name == "HEX" {
 			hasDigit := strings.ContainsAny(value, "0123456789")
 			hasLetter := strings.ContainsAny(strings.ToLower(value), "abcdefx")
@@ -192,7 +214,8 @@ func (c compiledLogProcessor) dedupeRows(rows []map[string]any) []map[string]any
 			}
 		}
 		if len(g.samples) < sampleN {
-			g.samples = append(g.samples, cloneRow(row))
+			sampleRow, _ := truncateRowStrings(row, maxFieldRunesWhenTrimming)
+			g.samples = append(g.samples, sampleRow)
 		}
 		if v, ms, ok := resolveDedupeTime(row, p.TimeKey); ok {
 			if !g.hasTime || ms < g.firstMs {
@@ -217,20 +240,33 @@ func (c compiledLogProcessor) dedupeRows(rows []map[string]any) []map[string]any
 	})
 
 	total := len(rows)
-	out := make([]map[string]any, 0, min(len(list), maxPatterns+1))
-	for i, g := range list {
-		if i == maxPatterns {
-			rest := 0
-			for _, other := range list[i:] {
-				rest += other.count
+	kept := list
+	var omitted []*dedupeGroup
+	if len(list) > maxPatterns {
+		kept = list[:maxPatterns]
+		omitted = list[maxPatterns:]
+		if maxPatterns >= 2 {
+			var tailErrors, restOmitted []*dedupeGroup
+			for _, g := range omitted {
+				if dedupeErrorPattern.MatchString(g.pattern) {
+					tailErrors = append(tailErrors, g)
+				} else {
+					restOmitted = append(restOmitted, g)
+				}
 			}
-			out = append(out, map[string]any{
-				"pattern":   fmt.Sprintf("(其余 %d 种模板，已省略)", len(list)-i),
-				"count":     rest,
-				"totalRows": total,
-			})
-			break
+			if len(tailErrors) > 0 {
+				reserve := min(len(tailErrors), max(1, maxPatterns/5))
+				if reserve >= maxPatterns {
+					reserve = maxPatterns - 1
+				}
+				kept = append(append([]*dedupeGroup{}, list[:maxPatterns-reserve]...), tailErrors[:reserve]...)
+				omitted = append(append([]*dedupeGroup{}, list[maxPatterns-reserve:maxPatterns]...), tailErrors[reserve:]...)
+				omitted = append(omitted, restOmitted...)
+			}
 		}
+	}
+	out := make([]map[string]any, 0, len(kept)+1)
+	for _, g := range kept {
 		item := map[string]any{
 			"pattern":   g.pattern,
 			"count":     g.count,
@@ -245,6 +281,17 @@ func (c compiledLogProcessor) dedupeRows(rows []map[string]any) []map[string]any
 			item["values"] = vars
 		}
 		out = append(out, item)
+	}
+	if len(omitted) > 0 {
+		rest := 0
+		for _, other := range omitted {
+			rest += other.count
+		}
+		out = append(out, map[string]any{
+			"pattern":   fmt.Sprintf("(其余 %d 种模板，已省略)", len(omitted)),
+			"count":     rest,
+			"totalRows": total,
+		})
 	}
 	return out
 }

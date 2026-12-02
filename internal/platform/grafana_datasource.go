@@ -17,6 +17,8 @@ type grafanaDatasourceSpec struct {
 	Modes           []grafanaQueryMode `json:"modes"`
 	// Options 为编辑页要展示的可选配置项：interval、maxDataPoints、maxLines、timeField。
 	Options []string `json:"options"`
+	// RequireMaxLinesExpr 表示该数据源协议不支持独立 maxLines 字段，日志查询须在语句中通过 {{maxLines}} 限制条数。
+	RequireMaxLinesExpr bool `json:"requireMaxLinesExpr,omitempty"`
 	// dialect 接收数据源类型，同一类内部可再细分（如 MySQL 与 PostgreSQL 的反斜杠规则相反）。
 	dialect func(dsType string) grafanaDialect
 	// payload 把渲染后的查询语句写入 /api/ds/query 的单条查询；refId 与 datasource 已由调用方填好。

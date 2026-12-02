@@ -20,7 +20,11 @@ var elasticsearchDatasource = grafanaDatasourceSpec{
 	},
 	Options: []string{"maxLines", "timeField"},
 	dialect: func(string) grafanaDialect {
-		return grafanaDialect{quotes: map[byte]quoteEscape{'"': escapeBackslash}, luceneEscape: true}
+		return grafanaDialect{
+			quotes:       map[byte]quoteEscape{'"': escapeBackslash},
+			luceneEscape: true,
+			listArray:    &listArraySyntax{prefix: esArrayPrefix, quote: '"', sep: " OR ", hint: "field:({{参数}})"},
+		}
 	},
 	payload: elasticsearchPayload,
 }
@@ -95,13 +99,9 @@ func elasticsearchPayload(item map[string]any, q GrafanaQuery, expr string, grou
 	if metricType != "raw_data" && metricType != "logs" {
 		metricType = "raw_data"
 	}
-	size := q.MaxLines
-	if size <= 0 {
-		size = grafanaDefaultMaxLines
-	}
 	item["query"] = expr
 	item["metrics"] = []map[string]any{
-		{"id": "1", "type": metricType, "settings": map[string]any{"size": strconv.Itoa(size)}},
+		{"id": "1", "type": metricType, "settings": map[string]any{"size": strconv.Itoa(q.effectiveMaxLines())}},
 	}
 	item["bucketAggs"] = []any{}
 	if strings.TrimSpace(q.TimeField) != "" {

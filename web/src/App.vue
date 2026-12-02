@@ -29,7 +29,7 @@ import {
   grafanaSpecOf,
   podExample,
 } from "./types";
-import { extractPointerSample, responsePaths } from "./outputPaths";
+import { extractPointerSample, extractPointerSamples, responsePaths } from "./outputPaths";
 
 const user = ref<User | null>(null);
 const loading = ref(true);
@@ -120,7 +120,7 @@ const grafanaParameterTypes: Record<"string" | "boolean" | "integer" | "number" 
   boolean: "布尔值",
   integer: "整数",
   number: "数值",
-  // 仅能写在 Prometheus/Loki 的 =~ / !~ 正则匹配引号内，后端展开为 (?:a|b)
+  // 支持 Prometheus/Loki 正则（=~ "{{参数}}"）、SQL IN ({{参数}})、VictoriaLogs in({{参数}}) 及 ES :({{参数}})
   array: "数组",
 };
 const isGrafanaEditor = computed(() => editor.value?.kind === "grafana");
@@ -549,6 +549,7 @@ function removeGrafanaQuery(index: number) {
 
 function clearQueryTypeSpecificFields(q: GrafanaQuery) {
   if (q.dataType !== "logs") q.logProcessors = undefined;
+  if (!querySupportsMaxLines(q)) q.maxLines = undefined;
   if (q.dataType !== "metrics" || q.queryMode === "instant") {
     q.maxPoints = undefined;
     q.includeSeries = undefined;
@@ -588,8 +589,8 @@ function selectQueryDatasource(q: GrafanaQuery, uid: string) {
     q.datasourceType = ds.type;
     q.datasourceName = ds.name;
     q.dataType = defaultGrafanaDataType(ds.type);
-    clearQueryTypeSpecificFields(q);
     q.queryMode = "";
+    clearQueryTypeSpecificFields(q);
   } else {
     q.datasourceType = "";
     q.datasourceName = "";
@@ -599,8 +600,11 @@ function selectQueryDatasource(q: GrafanaQuery, uid: string) {
   }
 }
 
-function queryExprPlaceholder(dsType: string) {
-  return grafanaSpecOf(dsType).placeholder;
+function queryExprPlaceholder(q: GrafanaQuery) {
+  if (queryRequiresMaxLinesExpr(q)) {
+    return "例如：SELECT * FROM events WHERE host_ip = '{{host_ip}}' LIMIT {{maxLines}}";
+  }
+  return grafanaSpecOf(q.datasourceType).placeholder;
 }
 
 function queryModeOptions(dsType: string) {
@@ -609,6 +613,14 @@ function queryModeOptions(dsType: string) {
 
 function queryOptionEnabled(q: GrafanaQuery, option: string) {
   return grafanaSpecOf(q.datasourceType).options.includes(option);
+}
+
+function querySupportsMaxLines(q: GrafanaQuery) {
+  return !esAggregation(q) && (queryOptionEnabled(q, "maxLines") || q.dataType === "logs");
+}
+
+function queryRequiresMaxLinesExpr(q: GrafanaQuery) {
+  return q.dataType === "logs" && Boolean(grafanaSpecOf(q.datasourceType).requireMaxLinesExpr);
 }
 
 function cancelGrafanaParameterSync() {
@@ -642,7 +654,7 @@ function syncGrafanaParameters(manual = false) {
       for (const match of text.matchAll(/\{\{([A-Za-z_][A-Za-z0-9_.-]{0,127})\}\}/g)) {
         const name = match[1];
         const lower = name.toLowerCase();
-        if (lower === "from" || lower === "to") continue;
+        if (lower === "from" || lower === "to" || lower === "maxlines") continue;
         const prev = desiredByLower.get(lower);
         if (prev) {
           if (prev !== name) {
@@ -710,7 +722,7 @@ function syncGrafanaParameters(manual = false) {
 
     preview.value = "schema";
     if (!added && !removed && !renamed) {
-      notify(desiredOrder.length ? "变量参数已与当前占位符一致" : "查询语句中没有可同步的占位符（from / to 为内置时间参数）");
+      notify(desiredOrder.length ? "变量参数已与当前占位符一致" : "查询语句中没有可同步的占位符（from / to / maxLines 为内置参数）");
       return;
     }
     const parts: string[] = [];
@@ -843,6 +855,13 @@ function removeOutputField(index: number) {
 function sampleForOutputField(field: { source: "response" | "fixed"; value: string }) {
   if (field.source !== "response" || !successfulResponse.value || !result.value) return "";
   return extractPointerSample(result.value.body, field.value);
+}
+
+function samplesForOutputField(field: { source: "response" | "fixed"; value: string }) {
+  if (field.source !== "response" || !successfulResponse.value || !result.value) {
+    return { text: "", splitLines: false, count: 0 };
+  }
+  return extractPointerSamples(result.value.body, field.value);
 }
 
 function extractQuery() {
@@ -2076,7 +2095,7 @@ onUnmounted(() => {
                             />
                           </label>
                           <label
-                            v-if="queryOptionEnabled(q, 'maxLines') && !esAggregation(q)"
+                            v-if="querySupportsMaxLines(q)"
                           >
                             最大返回条数（选填）
                             <input
@@ -2107,10 +2126,13 @@ onUnmounted(() => {
                             spellcheck="false"
                             class="code-input"
                             :aria-label="`查询 ${q.refId || qIndex + 1} 语句`"
-                            :placeholder="queryExprPlaceholder(q.datasourceType)"
+                            :placeholder="queryExprPlaceholder(q)"
                             @input="onGrafanaQueryInput"
                           />
                         </label>
+                        <p v-if="queryRequiresMaxLinesExpr(q)" class="field-help">
+                          <span>SQL 日志查询须在语句中使用 <code>{{ "{" + "{maxLines}" + "}" }}</code> 限制返回条数（如 <code>LIMIT {{ "{" + "{maxLines}" + "}" }}</code>、<code>TOP {{ "{" + "{maxLines}" + "}" }}</code>），未填上限时默认 100。</span>
+                        </p>
 
                         <details
                           v-if="q.dataType === 'metrics' && q.queryMode !== 'instant'"
@@ -2189,7 +2211,7 @@ onUnmounted(() => {
                     <div class="parameter-heading">
                       <div class="group-title">
                         <h2>变量参数映射</h2>
-                        <HelpHint label="变量参数说明" text="对应查询语句中的 {{变量}} 占位符（from / to 已内置）。可配置由客户端填写或固定值，勾选筛选参数表示至少填写一项。" />
+                        <HelpHint label="变量参数说明" text="对应查询语句中的 {{变量}} 占位符（from / to / maxLines 已内置）。数组参数支持 Prometheus/Loki 正则（=~ &quot;{{参数}}&quot;）、SQL（IN ({{参数}})）、VictoriaLogs（in({{参数}})）与 ES（:({{参数}})）。" />
                       </div>
                       <button type="button" class="button small" @click="addParameter()">
                         ＋ 添加参数
@@ -2548,6 +2570,7 @@ onUnmounted(() => {
                         v-model="field.processors"
                         :scope-label="field.name || `输出字段 ${index + 1}`"
                         :sample-hint="sampleForOutputField(field)"
+                        :samples-hint="samplesForOutputField(field)"
                         :disabled="published || saving"
                       />
                     </div>

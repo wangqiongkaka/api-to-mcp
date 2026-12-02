@@ -57,14 +57,13 @@ export function responsePaths(body: string) {
   return options;
 }
 
-/** 按 JSON Pointer 从调试响应中提取首条真实样例，便于一键带入数据处理与划选生成正则。 */
-export function extractPointerSample(body: string, pointer: string): string {
-  if (!body || !pointer || !pointer.startsWith("/")) return "";
+function resolvePointerValue(body: string, pointer: string): unknown {
+  if (!body || !pointer || !pointer.startsWith("/")) return undefined;
   let current: unknown;
   try {
     current = JSON.parse(body);
   } catch {
-    return "";
+    return undefined;
   }
   const parts = pointer
     .slice(1)
@@ -73,24 +72,65 @@ export function extractPointerSample(body: string, pointer: string): string {
   for (const part of parts) {
     if (Array.isArray(current)) {
       if (part === "*") {
-        if (!current.length) return "";
+        if (!current.length) return undefined;
         current = current[0];
         continue;
       }
       const idx = Number(part);
-      if (!Number.isInteger(idx) || idx < 0 || idx >= current.length) return "";
+      if (!Number.isInteger(idx) || idx < 0 || idx >= current.length) return undefined;
       current = current[idx];
     } else if (current !== null && typeof current === "object") {
-      if (!(part in (current as Record<string, unknown>))) return "";
+      if (!(part in (current as Record<string, unknown>))) return undefined;
       current = (current as Record<string, unknown>)[part];
     } else {
-      return "";
+      return undefined;
     }
   }
+  return current;
+}
+
+/** 按 JSON Pointer 从调试响应中提取首条真实样例，便于一键带入数据处理与划选生成正则。 */
+export function extractPointerSample(body: string, pointer: string): string {
+  let current = resolvePointerValue(body, pointer);
   if (Array.isArray(current)) {
     if (!current.length) return "";
     current = current[0];
   }
   if (current === null || current === undefined) return "";
   return typeof current === "string" ? current : JSON.stringify(current);
+}
+
+/** 按 JSON Pointer 提取多条真实样例，供步骤预览一次验证行过滤与模板去重效果。 */
+export function extractPointerSamples(
+  body: string,
+  pointer: string,
+  limit = 10,
+): { text: string; splitLines: boolean; count: number } {
+  const current = resolvePointerValue(body, pointer);
+  if (Array.isArray(current) && current.length > 1) {
+    const items = current.slice(0, limit).filter((item) => item !== null && item !== undefined);
+    if (items.length > 1) {
+      if (items.every((item) => typeof item === "object" && !Array.isArray(item))) {
+        return {
+          text: items.map((item) => JSON.stringify(item)).join("\n"),
+          splitLines: false,
+          count: items.length,
+        };
+      }
+      if (items.every((item) => typeof item === "string" && !item.includes("\n"))) {
+        return {
+          text: (items as string[]).join("\n"),
+          splitLines: true,
+          count: items.length,
+        };
+      }
+      return {
+        text: JSON.stringify(items, null, 2),
+        splitLines: false,
+        count: items.length,
+      };
+    }
+  }
+  const single = extractPointerSample(body, pointer);
+  return { text: single, splitLines: false, count: single ? 1 : 0 };
 }

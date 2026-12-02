@@ -25,13 +25,9 @@ var lokiDatasource = grafanaDatasourceSpec{
 		if mode != "instant" && mode != "range" {
 			mode = "range"
 		}
-		maxLines := q.MaxLines
-		if maxLines <= 0 {
-			maxLines = grafanaDefaultMaxLines
-		}
 		item["expr"] = expr
 		item["queryType"] = mode
-		item["maxLines"] = maxLines
+		item["maxLines"] = q.effectiveMaxLines()
 		if q.Interval != "" {
 			item["interval"] = strings.TrimSpace(q.Interval)
 		}

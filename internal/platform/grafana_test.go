@@ -3,6 +3,7 @@ package platform
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"reflect"
@@ -142,9 +143,45 @@ func TestGrafanaDefinitionValidateAndSchema(t *testing.T) {
 		{"重复定义内置 from 参数", func(d *Definition) {
 			d.Parameters = append(d.Parameters, Parameter{Name: "from", In: "query", Type: "string", Required: true})
 		}},
+		{"重复定义内置 maxLines 参数", func(d *Definition) {
+			d.Parameters = append(d.Parameters, Parameter{Name: "MAXLINES", In: "query", Type: "integer", Required: true})
+		}},
+		{"内置 maxLines 大小写错误", func(d *Definition) {
+			d.Grafana.Queries[1].Expr = `host:"{{host_ip}}" | limit {{maxlines}}`
+		}},
+		{"metrics 查询使用 maxLines", func(d *Definition) {
+			d.Grafana.Queries[0].Expr = `up{instance=~"{{host_ip}}"} | limit {{maxLines}}`
+		}},
+		{"ClickHouse 日志缺少 maxLines", func(d *Definition) {
+			d.Grafana.Queries = append(d.Grafana.Queries, GrafanaQuery{
+				RefID: "C", DatasourceUID: "u3", DatasourceType: "grafana-clickhouse-datasource", DataType: "logs",
+				Expr: `SELECT * FROM logs WHERE ip='{{host_ip}}' LIMIT 100`,
+			})
+		}},
+		{"SQL 日志仅在行注释含 maxLines", func(d *Definition) {
+			d.Grafana.Queries = append(d.Grafana.Queries, GrafanaQuery{
+				RefID: "C", DatasourceUID: "u3", DatasourceType: "mysql", DataType: "logs",
+				Expr: "SELECT * FROM logs WHERE ip='{{host_ip}}' -- LIMIT {{maxLines}}",
+			})
+		}},
+		{"SQL 日志仅在块注释含 maxLines", func(d *Definition) {
+			d.Grafana.Queries = append(d.Grafana.Queries, GrafanaQuery{
+				RefID: "C", DatasourceUID: "u3", DatasourceType: "grafana-postgresql-datasource", DataType: "logs",
+				Expr: "SELECT * FROM logs WHERE ip='{{host_ip}}' /* LIMIT {{maxLines}} */",
+			})
+		}},
+		{"SQL 日志仅在字符串字面量含 maxLines", func(d *Definition) {
+			d.Grafana.Queries = append(d.Grafana.Queries, GrafanaQuery{
+				RefID: "C", DatasourceUID: "u3", DatasourceType: "grafana-clickhouse-datasource", DataType: "logs",
+				Expr: "SELECT * FROM logs WHERE ip='{{host_ip}}' AND tag='{{maxLines}}'",
+			})
+		}},
 		{"空占位符", func(d *Definition) { d.Grafana.Queries[0].Expr = `up{instance="{{}}"}` }},
 		{"RefID 重复", func(d *Definition) { d.Grafana.Queries[1].RefID = "a" }},
-		{"数组参数不能用于 VictoriaLogs", func(d *Definition) { d.Parameters[0].Type = "array" }},
+		{"数组参数不能写在 VictoriaLogs 引号内", func(d *Definition) {
+			d.Parameters[0].Type = "array"
+			d.Grafana.Queries[1].Expr = `host:"{{host_ip}}"`
+		}},
 		{"说明超长", func(d *Definition) { d.Grafana.Queries[0].Description = strings.Repeat("说", 201) }},
 		{"非法 dataType", func(d *Definition) { d.Grafana.Queries[0].DataType = "traces" }},
 		{"不支持调用审批", func(d *Definition) { d.Approval = &ApprovalRule{Approver: "self"} }},
@@ -568,17 +605,31 @@ func TestFormatGrafanaResponseTruncation(t *testing.T) {
 		return parsed.Results, len(out)
 	}
 
-	// 条数：A 达到 maxLines 被标记，B 未达到；ES 聚合与指标查询不参与条数判断。
+	// 条数：A、D(ClickHouse logs)、E(MySQL 默认 100) 达到各自上限被标记，B、F 未达到；ES 聚合与指标查询不参与条数判断。
 	res, _ := run(0, []GrafanaQuery{
 		{RefID: "A", DatasourceType: "loki", MaxLines: 3},
 		{RefID: "B", DatasourceType: "loki", MaxLines: 5},
 		{RefID: "C", DatasourceType: "elasticsearch", QueryMode: "count"},
-	}, map[string]map[string]any{"A": logFrame(3, "x"), "B": logFrame(3, "x"), "C": logFrame(100, "x")})
-	if !res["A"].Truncated || res["A"].Hint != "结果条数已达上限"+grafanaTruncateAdvice {
-		t.Fatalf("A 应提示条数截断：%#v", res["A"])
+		{RefID: "D", DatasourceType: "grafana-clickhouse-datasource", DataType: "logs", MaxLines: 4},
+		{RefID: "E", DatasourceType: "mysql", DataType: "logs"},
+		{RefID: "F", DatasourceType: "mysql", DataType: "logs", MaxLines: 10},
+	}, map[string]map[string]any{
+		"A": logFrame(3, "x"),
+		"B": logFrame(3, "x"),
+		"C": logFrame(100, "x"),
+		"D": logFrame(4, "x"),
+		"E": logFrame(100, "x"),
+		"F": logFrame(4, "x"),
+	})
+	for _, ref := range []string{"A", "D", "E"} {
+		if !res[ref].Truncated || res[ref].Hint != "结果条数已达上限"+grafanaTruncateAdvice {
+			t.Fatalf("%s 应提示条数截断：%#v", ref, res[ref])
+		}
 	}
-	if res["B"].Truncated || res["C"].Truncated {
-		t.Fatalf("B、C 不应被标记截断：%#v %#v", res["B"], res["C"])
+	for _, ref := range []string{"B", "C", "F"} {
+		if res[ref].Truncated {
+			t.Fatalf("%s 不应被标记截断：%#v", ref, res[ref])
+		}
 	}
 
 	// 大小：超过 1 KiB 时按比例裁掉末尾的行，rowCount 与实际行数一致。
@@ -601,7 +652,7 @@ func TestFormatGrafanaResponseTruncation(t *testing.T) {
 		if !e.Truncated || e.Hint != want+grafanaTruncateAdvice || f.RowCount != len(f.Rows) || len(f.Rows) >= 20 {
 			t.Fatalf("%s 大小截断结果不符：%#v", ref, e)
 		}
-		if len(f.Rows) == 0 || f.Rows[0]["Time"] != "2023-11-14T22:13:20Z" {
+		if len(f.Rows) == 0 || f.Rows[0]["Time"] != "2023-11-15T06:13:20+08:00" {
 			t.Fatalf("%s 应保留开头的行：%#v", ref, f.Rows)
 		}
 	}
@@ -630,5 +681,185 @@ func TestGrafanaHints(t *testing.T) {
 	}
 	if grafanaHints([]byte(`{"results":{"A":{}}}`)) != "" {
 		t.Fatal("没有截断时不应返回提示")
+	}
+}
+
+func TestGrafanaSQLLogsMaxLinesValidationAndRender(t *testing.T) {
+	def := Definition{
+		Kind:           "grafana",
+		Name:           "sql_logs_query",
+		Description:    "多 SQL 日志查询条数上限",
+		TimeoutSeconds: 15,
+		Grafana: &GrafanaConfig{
+			ConnectionID: 1,
+			DefaultFrom:  "now-1h",
+			DefaultTo:    "now",
+			Queries: []GrafanaQuery{
+				{RefID: "A", DatasourceUID: "u1", DatasourceType: "grafana-clickhouse-datasource", DataType: "logs", MaxLines: 25, Expr: `SELECT * FROM logs WHERE ip='{{host_ip}}' LIMIT {{maxLines}}`},
+				{RefID: "B", DatasourceUID: "u2", DatasourceType: "mysql", DataType: "logs", Expr: `SELECT * FROM events WHERE ip='{{host_ip}}' [[LIMIT {{maxLines}}]]`},
+				{RefID: "C", DatasourceUID: "u3", DatasourceType: "mssql", DataType: "logs", MaxLines: 15, Expr: `SELECT TOP {{maxLines}} * FROM audit WHERE ip='{{host_ip}}'`},
+				{RefID: "D", DatasourceUID: "u4", DatasourceType: "oracle", DataType: "logs", MaxLines: 10, Expr: `SELECT * FROM logs WHERE ip='{{host_ip}}' FETCH FIRST {{maxLines}} ROWS ONLY`},
+				{RefID: "E", DatasourceUID: "u5", DatasourceType: "victoriametrics-logs-datasource", DataType: "logs", MaxLines: 40, Expr: `host:"{{host_ip}}" | limit {{maxLines}}`},
+			},
+		},
+		Parameters: []Parameter{
+			{Name: "host_ip", In: "query", Type: "string", Required: true, NonEmpty: true},
+		},
+	}
+	if err := def.Validate(); err != nil {
+		t.Fatalf("合法 SQL 日志查询应通过校验：%v", err)
+	}
+	schema := def.InputSchema()
+	props := schema["properties"].(map[string]any)
+	if _, exists := props["maxLines"]; exists {
+		t.Fatalf("maxLines 不应暴露给 MCP 客户端：%#v", props)
+	}
+
+	conn := grafanaConnectionRecord{
+		GrafanaConnection: GrafanaConnection{ID: 1, Name: "test", BaseURL: "https://grafana.example.com", AuthType: "bearer"},
+		Credentials:       grafanaCredentials{Token: "tok-123"},
+	}
+	req, _, _, err := def.buildGrafanaRequest(conn, map[string]any{"host_ip": "10.0.0.8"})
+	if err != nil {
+		t.Fatalf("构造 SQL 日志请求失败：%v", err)
+	}
+	bodyBytes, _ := io.ReadAll(req.Body)
+	var payload struct {
+		Queries []map[string]any `json:"queries"`
+	}
+	if err := json.Unmarshal(bodyBytes, &payload); err != nil {
+		t.Fatal(err)
+	}
+	wantStmts := map[int]string{
+		0: `SELECT * FROM logs WHERE ip='10.0.0.8' LIMIT 25`,
+		1: `SELECT * FROM events WHERE ip='10.0.0.8' LIMIT 100`,
+		2: `SELECT TOP 15 * FROM audit WHERE ip='10.0.0.8'`,
+		3: `SELECT * FROM logs WHERE ip='10.0.0.8' FETCH FIRST 10 ROWS ONLY`,
+		4: `host:"10.0.0.8" | limit 40`,
+	}
+	for i, want := range wantStmts {
+		got := payload.Queries[i]["rawSql"]
+		if got == nil {
+			got = payload.Queries[i]["expr"]
+		}
+		if got != want {
+			t.Fatalf("查询 %d 渲染不符：got=%v want=%q", i, got, want)
+		}
+	}
+}
+
+func TestGrafanaTruncateLongRowPreservesFloor(t *testing.T) {
+	hugeStack := "NullPointerException at top\n" + strings.Repeat("at com.example.Frame(Main.java:10)\n", 150) + "Caused by: RootCause"
+	raw, _ := json.Marshal(map[string]any{
+		"results": map[string]any{
+			"A": map[string]any{
+				"status": 200,
+				"frames": []map[string]any{{
+					"schema": map[string]any{
+						"name":   "A",
+						"fields": []map[string]any{{"name": "Time", "type": "time"}, {"name": "_msg", "type": "string"}},
+					},
+					"data": map[string]any{
+						"values": []any{
+							[]any{1700000000000, 1700000001000},
+							[]any{hugeStack, "second row"},
+						},
+					},
+				}},
+			},
+		},
+	})
+	// 限制 1 KiB：旧逻辑会直接裁成 rows=[]；新逻辑至少保底保留 1 行且截断保留头尾。
+	out, err := formatGrafanaResponse("now-1h", "now", []GrafanaQuery{{RefID: "A", DatasourceType: "loki", DataType: "logs"}}, 1, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		Results map[string]struct {
+			Truncated bool   `json:"truncated"`
+			Hint      string `json:"hint"`
+			Frames    []struct {
+				RowCount int              `json:"rowCount"`
+				Rows     []map[string]any `json:"rows"`
+			} `json:"frames"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	entry := parsed.Results["A"]
+	if !entry.Truncated || !strings.Contains(entry.Hint, "结果大小已达上限") {
+		t.Fatalf("应标记大小截断提示：%#v", entry)
+	}
+	if len(entry.Frames) != 1 || entry.Frames[0].RowCount != 1 || len(entry.Frames[0].Rows) != 1 {
+		t.Fatalf("超长单行不应被裁成 0 行：%#v", entry.Frames)
+	}
+	msg, _ := entry.Frames[0].Rows[0]["_msg"].(string)
+	if !strings.Contains(msg, "NullPointerException at top") || !strings.Contains(msg, "Caused by: RootCause") || !strings.Contains(msg, "...[已省略") {
+		t.Fatalf("超长文本应保留头尾并注明省略字符数：%q", msg)
+	}
+}
+
+func TestGrafanaOutputFieldsTrimmedAfterProcessing(t *testing.T) {
+	// 20 行日志每行带 200 字节噪声字段（合计超 4 KiB），但配置 MaxResultKiB=1 与 keep_fields+dedupe 后不足 1 KiB：
+	// 应保留全部 20 条进 dedupe（totalRows=20），不能在预处理前就被裁掉。
+	const rowCount = 20
+	times := make([]any, rowCount)
+	msgs := make([]any, rowCount)
+	noises := make([]any, rowCount)
+	for i := range rowCount {
+		times[i] = 1700000000000 + i*1000
+		msgs[i] = fmt.Sprintf("order-%d timeout calling 10.0.0.%d", i+1, (i%2)+1)
+		noises[i] = strings.Repeat("n", 220)
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"results": map[string]any{
+			"A": map[string]any{
+				"status": 200,
+				"frames": []map[string]any{{
+					"schema": map[string]any{
+						"name":   "A",
+						"fields": []map[string]any{{"name": "Time", "type": "time"}, {"name": "_msg", "type": "string"}, {"name": "noise", "type": "string"}},
+					},
+					"data": map[string]any{"values": []any{times, msgs, noises}},
+				}},
+			},
+		},
+	})
+	formatted, err := formatGrafanaResponse("now-1h", "now", []GrafanaQuery{{RefID: "A", DatasourceType: "loki", DataType: "logs", MaxLines: 100}}, -1, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapped, err := mapOutput([]OutputField{{
+		Name:   "patterns",
+		Source: "response",
+		Value:  "/results/A/frames/0/rows",
+		Processors: []LogProcessor{
+			{Type: "keep_fields", Fields: []string{"Time", "_msg"}},
+			{Type: "dedupe", Masks: []string{`(?P<order>order-\d+)`}},
+		},
+	}}, formatted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, trimmed, err := trimMappedOutput(mapped, 1<<10); err != nil || trimmed {
+		t.Fatalf("精简去重后已低于 1 KiB，不应再被截断：trimmed=%v err=%v", trimmed, err)
+	}
+	if !strings.Contains(string(mapped), `"totalRows":20`) || !strings.Contains(string(mapped), `<order> timeout calling <IP>`) {
+		t.Fatalf("应统计完整 20 条并保留自定义占位符：%s", mapped)
+	}
+
+	// 若映射后本身仍超过体积预算，trimMappedOutput 应按预算裁末尾并保留开头项。
+	bigMapped, err := mapOutput([]OutputField{{
+		Name:   "rows",
+		Source: "response",
+		Value:  "/results/A/frames/0/rows",
+	}}, formatted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trimmedOut, wasTrimmed, err := trimMappedOutput(bigMapped, 1<<10)
+	if err != nil || !wasTrimmed || len(trimmedOut) > 1024 {
+		t.Fatalf("映射结果仍超 1 KiB 时应裁剪到预算内：trimmed=%v len=%d err=%v", wasTrimmed, len(trimmedOut), err)
 	}
 }

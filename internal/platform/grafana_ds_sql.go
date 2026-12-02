@@ -10,14 +10,21 @@ var sqlModes = []grafanaQueryMode{
 const sqlPlaceholder = "例如：SELECT * FROM events WHERE host_ip = '{{host_ip}}' LIMIT 100"
 
 var clickhouseDatasource = grafanaDatasourceSpec{
-	Family:          "clickhouse",
-	Keywords:        []string{"clickhouse"},
-	DefaultDataType: "metrics",
-	Placeholder:     sqlPlaceholder,
-	Modes:           sqlModes,
-	Options:         []string{},
+	Family:              "clickhouse",
+	Keywords:            []string{"clickhouse"},
+	DefaultDataType:     "metrics",
+	Placeholder:         sqlPlaceholder,
+	Modes:               sqlModes,
+	Options:             []string{},
+	RequireMaxLinesExpr: true,
 	dialect: func(string) grafanaDialect {
-		return grafanaDialect{quotes: map[byte]quoteEscape{'\'': escapeBackslashDouble, '"': escapeBackslashDouble, '`': escapeBackslashDouble}, lineComments: []string{"--", "#"}, blockComments: true, numericOnly: true}
+		return grafanaDialect{
+			quotes:        map[byte]quoteEscape{'\'': escapeBackslashDouble, '"': escapeBackslashDouble, '`': escapeBackslashDouble},
+			lineComments:  []string{"--", "#"},
+			blockComments: true,
+			numericOnly:   true,
+			listArray:     &listArraySyntax{prefix: sqlArrayPrefix, quote: '\'', sep: ", ", hint: "IN ({{参数}})"},
+		}
 	},
 	payload: func(item map[string]any, q GrafanaQuery, expr string, _ []string) {
 		formatCode := 1 // 1 = Table, 0 = TimeSeries
@@ -31,22 +38,24 @@ var clickhouseDatasource = grafanaDatasourceSpec{
 }
 
 var sqlDatasource = grafanaDatasourceSpec{
-	Family:          "sql",
-	Keywords:        []string{"mysql", "postgres", "mssql", "sqlite", "trino", "oracle", "snowflake"},
-	DefaultDataType: "metrics",
-	Placeholder:     sqlPlaceholder,
-	Modes:           sqlModes,
-	Options:         []string{},
+	Family:              "sql",
+	Keywords:            []string{"mysql", "postgres", "mssql", "sqlite", "trino", "oracle", "snowflake"},
+	DefaultDataType:     "metrics",
+	Placeholder:         sqlPlaceholder,
+	Modes:               sqlModes,
+	Options:             []string{},
+	RequireMaxLinesExpr: true,
 	// MySQL 与 PostgreSQL 的反斜杠规则相反，需按具体类型区分。
 	dialect: func(dsType string) grafanaDialect {
 		t := strings.ToLower(dsType)
+		list := &listArraySyntax{prefix: sqlArrayPrefix, quote: '\'', sep: ", ", hint: "IN ({{参数}})"}
 		switch {
 		case strings.Contains(t, "mysql"):
-			return grafanaDialect{quotes: map[byte]quoteEscape{'\'': escapeBackslashDouble, '"': escapeBackslashDouble, '`': escapeDouble}, lineComments: []string{"--", "#"}, blockComments: true, numericOnly: true}
+			return grafanaDialect{quotes: map[byte]quoteEscape{'\'': escapeBackslashDouble, '"': escapeBackslashDouble, '`': escapeDouble}, lineComments: []string{"--", "#"}, blockComments: true, numericOnly: true, listArray: list}
 		case strings.Contains(t, "snowflake"):
-			return grafanaDialect{quotes: map[byte]quoteEscape{'\'': escapeBackslashDouble, '"': escapeDouble}, lineComments: []string{"--", "//"}, blockComments: true, numericOnly: true}
+			return grafanaDialect{quotes: map[byte]quoteEscape{'\'': escapeBackslashDouble, '"': escapeDouble}, lineComments: []string{"--", "//"}, blockComments: true, numericOnly: true, listArray: list}
 		}
-		return grafanaDialect{quotes: map[byte]quoteEscape{'\'': escapeDouble, '"': escapeDouble}, lineComments: []string{"--"}, blockComments: true, postgresE: strings.Contains(t, "postgres"), numericOnly: true}
+		return grafanaDialect{quotes: map[byte]quoteEscape{'\'': escapeDouble, '"': escapeDouble}, lineComments: []string{"--"}, blockComments: true, postgresE: strings.Contains(t, "postgres"), numericOnly: true, listArray: list}
 	},
 	payload: func(item map[string]any, q GrafanaQuery, expr string, _ []string) {
 		format := q.QueryMode

@@ -15,7 +15,11 @@ var victoriaLogsDatasource = grafanaDatasourceSpec{
 	},
 	Options: []string{"interval", "maxLines"},
 	dialect: func(string) grafanaDialect {
-		return grafanaDialect{quotes: map[byte]quoteEscape{'"': escapeBackslash, '\'': escapeBackslash, '`': escapeRaw}, lineComments: []string{"#"}}
+		return grafanaDialect{
+			quotes:       map[byte]quoteEscape{'"': escapeBackslash, '\'': escapeBackslash, '`': escapeRaw},
+			lineComments: []string{"#"},
+			listArray:    &listArraySyntax{prefix: vlArrayPrefix, quote: '"', sep: ", ", hint: "field:in({{参数}})"},
+		}
 	},
 	payload: func(item map[string]any, q GrafanaQuery, expr string, _ []string) {
 		mode := q.QueryMode
@@ -24,13 +28,9 @@ var victoriaLogsDatasource = grafanaDatasourceSpec{
 		default:
 			mode = "instant"
 		}
-		maxLines := q.MaxLines
-		if maxLines <= 0 {
-			maxLines = grafanaDefaultMaxLines
-		}
 		item["expr"] = expr
 		item["queryType"] = mode
-		item["maxLines"] = maxLines
+		item["maxLines"] = q.effectiveMaxLines()
 		if q.Interval != "" {
 			item["step"] = strings.TrimSpace(q.Interval)
 			item["interval"] = strings.TrimSpace(q.Interval)

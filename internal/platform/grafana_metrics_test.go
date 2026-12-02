@@ -312,7 +312,7 @@ func TestFormatGrafanaInstantMetricsReturnsRawRows(t *testing.T) {
 			t.Fatalf("即时查询不应做时序分析，却包含 %s：%s", unwanted, s)
 		}
 	}
-	if !strings.Contains(s, `"rows":[{"Time":"2023-11-14T22:13:20Z","Value":12.5}]`) || !strings.Contains(s, `"mode":"user"`) {
+	if !strings.Contains(s, `"rows":[{"Time":"2023-11-15T06:13:20+08:00","Value":12.5}]`) || !strings.Contains(s, `"mode":"user"`) {
 		t.Fatalf("即时查询应按原始行返回并保留标签：%s", s)
 	}
 
