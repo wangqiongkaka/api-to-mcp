@@ -152,7 +152,7 @@ func TestGrafanaDefinitionValidateAndSchema(t *testing.T) {
 		{"metrics 查询使用 maxLines", func(d *Definition) {
 			d.Grafana.Queries[0].Expr = `up{instance=~"{{host_ip}}"} | limit {{maxLines}}`
 		}},
-		{"ClickHouse 日志缺少 maxLines", func(d *Definition) {
+		{"ClickHouse 日志末尾手写 LIMIT 时不能自动追加", func(d *Definition) {
 			d.Grafana.Queries = append(d.Grafana.Queries, GrafanaQuery{
 				RefID: "C", DatasourceUID: "u3", DatasourceType: "grafana-clickhouse-datasource", DataType: "logs",
 				Expr: `SELECT * FROM logs WHERE ip='{{host_ip}}' LIMIT 100`,
@@ -160,19 +160,19 @@ func TestGrafanaDefinitionValidateAndSchema(t *testing.T) {
 		}},
 		{"SQL 日志仅在行注释含 maxLines", func(d *Definition) {
 			d.Grafana.Queries = append(d.Grafana.Queries, GrafanaQuery{
-				RefID: "C", DatasourceUID: "u3", DatasourceType: "mysql", DataType: "logs",
-				Expr: "SELECT * FROM logs WHERE ip='{{host_ip}}' -- LIMIT {{maxLines}}",
+				RefID: "C", DatasourceUID: "u3", DatasourceType: "mssql", DataType: "logs",
+				Expr: "SELECT * FROM logs WHERE ip='{{host_ip}}' -- TOP {{maxLines}}",
 			})
 		}},
 		{"SQL 日志仅在块注释含 maxLines", func(d *Definition) {
 			d.Grafana.Queries = append(d.Grafana.Queries, GrafanaQuery{
-				RefID: "C", DatasourceUID: "u3", DatasourceType: "grafana-postgresql-datasource", DataType: "logs",
-				Expr: "SELECT * FROM logs WHERE ip='{{host_ip}}' /* LIMIT {{maxLines}} */",
+				RefID: "C", DatasourceUID: "u3", DatasourceType: "mssql", DataType: "logs",
+				Expr: "SELECT * FROM logs WHERE ip='{{host_ip}}' /* TOP {{maxLines}} */",
 			})
 		}},
 		{"SQL 日志仅在字符串字面量含 maxLines", func(d *Definition) {
 			d.Grafana.Queries = append(d.Grafana.Queries, GrafanaQuery{
-				RefID: "C", DatasourceUID: "u3", DatasourceType: "grafana-clickhouse-datasource", DataType: "logs",
+				RefID: "C", DatasourceUID: "u3", DatasourceType: "oracle", DataType: "logs",
 				Expr: "SELECT * FROM logs WHERE ip='{{host_ip}}' AND tag='{{maxLines}}'",
 			})
 		}},
@@ -700,6 +700,9 @@ func TestGrafanaSQLLogsMaxLinesValidationAndRender(t *testing.T) {
 				{RefID: "C", DatasourceUID: "u3", DatasourceType: "mssql", DataType: "logs", MaxLines: 15, Expr: `SELECT TOP {{maxLines}} * FROM audit WHERE ip='{{host_ip}}'`},
 				{RefID: "D", DatasourceUID: "u4", DatasourceType: "oracle", DataType: "logs", MaxLines: 10, Expr: `SELECT * FROM logs WHERE ip='{{host_ip}}' FETCH FIRST {{maxLines}} ROWS ONLY`},
 				{RefID: "E", DatasourceUID: "u5", DatasourceType: "victoriametrics-logs-datasource", DataType: "logs", MaxLines: 40, Expr: `host:"{{host_ip}}" | limit {{maxLines}}`},
+				{RefID: "F", DatasourceUID: "u6", DatasourceType: "grafana-clickhouse-datasource", DataType: "logs", MaxLines: 30, Expr: "SELECT * FROM logs WHERE ip='{{host_ip}}'\nORDER BY ts DESC -- 最新在前\n;"},
+				{RefID: "G", DatasourceUID: "u7", DatasourceType: "grafana-postgresql-datasource", DataType: "logs", Expr: `SELECT * FROM logs WHERE ip='{{host_ip}}' /* LIMIT {{maxLines}} */`},
+				{RefID: "H", DatasourceUID: "u8", DatasourceType: "mysql", Expr: `SELECT count(*) FROM logs WHERE ip='{{host_ip}}'`},
 			},
 		},
 		Parameters: []Parameter{
@@ -736,6 +739,9 @@ func TestGrafanaSQLLogsMaxLinesValidationAndRender(t *testing.T) {
 		2: `SELECT TOP 15 * FROM audit WHERE ip='10.0.0.8'`,
 		3: `SELECT * FROM logs WHERE ip='10.0.0.8' FETCH FIRST 10 ROWS ONLY`,
 		4: `host:"10.0.0.8" | limit 40`,
+		5: "SELECT * FROM logs WHERE ip='10.0.0.8'\nORDER BY ts DESC -- 最新在前\nLIMIT 30",
+		6: "SELECT * FROM logs WHERE ip='10.0.0.8' /* LIMIT 100 */\nLIMIT 100",
+		7: `SELECT count(*) FROM logs WHERE ip='10.0.0.8'`,
 	}
 	for i, want := range wantStmts {
 		got := payload.Queries[i]["rawSql"]

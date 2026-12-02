@@ -90,6 +90,20 @@ func (q GrafanaQuery) supportsMaxLines() bool {
 	return !q.esAggregation() && (q.resolvedDataType() == "logs" || slices.Contains(grafanaSpecOf(q.DatasourceType).Options, "maxLines"))
 }
 
+// missingMaxLinesExpr 表示该查询是协议无独立 maxLines 字段的 SQL 日志查询，且语句中未写 {{maxLines}}。
+func (q GrafanaQuery) missingMaxLinesExpr() bool {
+	return grafanaSpecOf(q.DatasourceType).RequireMaxLinesExpr && q.resolvedDataType() == "logs" && !exprUsesUnquotedVar(q.Expr, q.DatasourceType, "maxLines")
+}
+
+// exprWithMaxLines 在调用时为未写 {{maxLines}} 的 SQL 日志查询末尾追加 LIMIT {{maxLines}}，保存的语句不变。
+func (q GrafanaQuery) exprWithMaxLines() string {
+	if !q.missingMaxLinesExpr() || !sqlAutoLimit(q.DatasourceType) {
+		return q.Expr
+	}
+	// 另起一行追加，末尾行注释不会吞掉 LIMIT。
+	return strings.TrimRight(q.Expr, "; \t\r\n") + "\nLIMIT {{maxLines}}"
+}
+
 type GrafanaConnection struct {
 	ID        int64     `json:"id"`
 	Name      string    `json:"name"`
@@ -728,8 +742,13 @@ func (d Definition) validateGrafana() error {
 			}
 			usedParams[name] = true
 		}
-		if grafanaSpecOf(q.DatasourceType).RequireMaxLinesExpr && q.resolvedDataType() == "logs" && !exprUsesUnquotedVar(q.Expr, q.DatasourceType, "maxLines") {
-			return fmt.Errorf("查询 %s 为 SQL 日志查询，请在查询语句中使用 {{maxLines}} 限制返回条数（如 LIMIT {{maxLines}}）", refID)
+		if q.missingMaxLinesExpr() {
+			if !sqlAutoLimit(q.DatasourceType) {
+				return fmt.Errorf("查询 %s 的数据源无法自动追加 LIMIT，请在查询语句中使用 {{maxLines}} 限制返回条数（如 TOP {{maxLines}}、FETCH FIRST {{maxLines}} ROWS ONLY）", refID)
+			}
+			if sqlTrailingLimit.MatchString(q.Expr) {
+				return fmt.Errorf("查询 %s 末尾已有 LIMIT，系统会按最大返回条数自动追加；请删除该 LIMIT 或改写为 LIMIT {{maxLines}}", refID)
+			}
 		}
 		if err := checkGrafanaArrayPlacement(q, paramByName); err != nil {
 			return err
@@ -932,7 +951,7 @@ func (d Definition) buildGrafanaRequest(conn grafanaConnectionRecord, args map[s
 			qValues["maxLines"] = grafanaRenderValue{text: strconv.Itoa(q.effectiveMaxLines()), trusted: true}
 			qFilled["maxLines"] = true
 		}
-		rendered, err := renderGrafanaExpr(resolveOptionalSegments(q.Expr, qFilled), q.DatasourceType, q.RefID, qValues)
+		rendered, err := renderGrafanaExpr(resolveOptionalSegments(q.exprWithMaxLines(), qFilled), q.DatasourceType, q.RefID, qValues)
 		if err != nil {
 			return nil, "", "", err
 		}

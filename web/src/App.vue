@@ -602,7 +602,7 @@ function selectQueryDatasource(q: GrafanaQuery, uid: string) {
 
 function queryExprPlaceholder(q: GrafanaQuery) {
   if (queryRequiresMaxLinesExpr(q)) {
-    return "例如：SELECT * FROM events WHERE host_ip = '{{host_ip}}' LIMIT {{maxLines}}";
+    return "例如：SELECT * FROM events WHERE host_ip = '{{host_ip}}' ORDER BY ts DESC";
   }
   return grafanaSpecOf(q.datasourceType).placeholder;
 }
@@ -2131,7 +2131,7 @@ onUnmounted(() => {
                           />
                         </label>
                         <p v-if="queryRequiresMaxLinesExpr(q)" class="field-help">
-                          <span>SQL 日志查询须在语句中使用 <code>{{ "{" + "{maxLines}" + "}" }}</code> 限制返回条数（如 <code>LIMIT {{ "{" + "{maxLines}" + "}" }}</code>、<code>TOP {{ "{" + "{maxLines}" + "}" }}</code>），未填上限时默认 100。</span>
+                          <span>无需手写 LIMIT：调用时自动在语句末尾追加 <code>LIMIT 最大返回条数</code>（未填默认 100）。需自定义位置时可写 <code>{{ "{" + "{maxLines}" + "}" }}</code>；MSSQL、Oracle 须手写（如 <code>TOP {{ "{" + "{maxLines}" + "}" }}</code>、<code>FETCH FIRST {{ "{" + "{maxLines}" + "}" }} ROWS ONLY</code>）。</span>
                         </p>
 
                         <details
