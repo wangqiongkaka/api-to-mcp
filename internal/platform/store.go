@@ -132,8 +132,20 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 			return nil, fmt.Errorf("FEISHU_WEBHOOK_URL 必须是完整的 HTTP/HTTPS 地址")
 		}
 	}
-	if !validSSOIdentity(cfg.AdminUsername) {
-		return nil, fmt.Errorf("ADMIN_USERNAME 必须填写初始管理员的准确 SSO 用户名")
+	// 多个管理员用英文逗号分隔；SSO 用户名精确匹配，故逐项去除首尾空白后不再做其他归一化。
+	var admins []string
+	for _, name := range strings.Split(cfg.AdminUsername, ",") {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if !validSSOIdentity(name) {
+			return nil, fmt.Errorf("ADMIN_USERNAME 含无效项，必须填写管理员的准确 SSO 用户名")
+		}
+		admins = append(admins, name)
+	}
+	if len(admins) == 0 {
+		return nil, fmt.Errorf("ADMIN_USERNAME 必须填写至少一位管理员的准确 SSO 用户名")
 	}
 	if strings.TrimSpace(cfg.SSOSecretSalt) == "" {
 		return nil, fmt.Errorf("SSO_SECRET_SALT 必须配置为 YY SSO 的真实签名盐值")
@@ -163,17 +175,19 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 	if _, err = tx.Exec(ctx, schema+approvalSchema+grafanaSchema); err != nil {
 		return nil, err
 	}
-	var exists bool
-	if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM users WHERE username=$1)", cfg.AdminUsername).Scan(&exists); err != nil {
-		return nil, err
-	}
-	// 已存在的同名账户提升为管理员；管理员无法在界面重新启用，故同时解除停用。
-	if !exists {
-		if _, err = tx.Exec(ctx, "INSERT INTO users(username,role) VALUES($1,'admin')", cfg.AdminUsername); err != nil {
+	for _, name := range admins {
+		var exists bool
+		if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM users WHERE username=$1)", name).Scan(&exists); err != nil {
 			return nil, err
 		}
-	} else if _, err = tx.Exec(ctx, "UPDATE users SET role='admin',disabled=false WHERE username=$1", cfg.AdminUsername); err != nil {
-		return nil, err
+		// 已存在的同名账户提升为管理员；管理员无法在界面重新启用，故同时解除停用。
+		if !exists {
+			if _, err = tx.Exec(ctx, "INSERT INTO users(username,role) VALUES($1,'admin')", name); err != nil {
+				return nil, err
+			}
+		} else if _, err = tx.Exec(ctx, "UPDATE users SET role='admin',disabled=false WHERE username=$1", name); err != nil {
+			return nil, err
+		}
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return nil, err

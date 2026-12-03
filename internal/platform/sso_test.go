@@ -178,6 +178,10 @@ func TestSSOConfigRequired(t *testing.T) {
 	}{
 		{"盐值缺失", func(c *Config) { c.SSOSecretSalt = "" }, "SSO_SECRET_SALT"},
 		{"管理员缺失", func(c *Config) { c.AdminUsername = "" }, "ADMIN_USERNAME"},
+		// 仅含分隔符或空白时不能启动，否则不会产生任何可登录的管理员。
+		{"管理员仅分隔符", func(c *Config) { c.AdminUsername = " , ," }, "ADMIN_USERNAME"},
+		// 多个管理员中只要有一项无效就整体拒绝，避免悄悄创建无法通过 SSO 登录的管理员账户。
+		{"管理员含非法项", func(c *Config) { c.AdminUsername = "admin,bad|name" }, "ADMIN_USERNAME"},
 		{"地址缺失", func(c *Config) { c.PublicURL = "" }, "PUBLIC_URL"},
 		{"地址带路径", func(c *Config) { c.PublicURL = "https://workbench.yy.com/path" }, "PUBLIC_URL"},
 		{"地址带凭据", func(c *Config) { c.PublicURL = "https://user:pass@workbench.yy.com" }, "PUBLIC_URL"},

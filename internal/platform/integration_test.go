@@ -711,8 +711,9 @@ func TestPlatformIntegration(t *testing.T) {
 	if code := jsonRequest(t, bob, "GET", server.URL+"/api/user/me", nil, nil); code != 403 {
 		t.Fatal("停用成员仍可登录")
 	}
+	// 多个管理员以英文逗号分隔（允许两侧空白），全部在启动时生效；未列出的成员不随之获得管理员权限。
 	promotedCfg := cfg
-	promotedCfg.AdminUsername = "bob"
+	promotedCfg.AdminUsername = "bob, alice"
 	promoted, err := New(ctx, promotedCfg)
 	if err != nil {
 		t.Fatal(err)
@@ -721,7 +722,13 @@ func TestPlatformIntegration(t *testing.T) {
 	var me User
 	loginSSO(t, bob, server.URL, "bob", "1002", cfg.SSOSecretSalt, &me)
 	if me.Role != "admin" {
-		t.Fatalf("ADMIN_USERNAME 对应的已有账户未提升为管理员：%+v", me)
+		t.Fatalf("ADMIN_USERNAME 对应的已有停用账户未提升为管理员：%+v", me)
+	}
+	if code := jsonRequest(t, alice, "GET", server.URL+"/api/user/me", nil, &me); code != 200 || me.Role != "admin" {
+		t.Fatalf("ADMIN_USERNAME 列表中的第二个账户未提升为管理员：%d %+v", code, me)
+	}
+	if code := jsonRequest(t, chinese, "GET", server.URL+"/api/user/me", nil, &me); code != 200 || me.Role != "member" {
+		t.Fatalf("未列入 ADMIN_USERNAME 的成员被提升为管理员：%d %+v", code, me)
 	}
 	if code := jsonRequest(t, admin, "GET", server.URL+"/api/user/me", nil, &me); code != 200 || me.Role != "admin" {
 		t.Fatal("原管理员被降级")
