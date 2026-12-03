@@ -172,10 +172,10 @@ func (o approvalOutcome) status() string {
 // 列表不读取加密的参数与结果，只在详情中读取。
 const approvalColumns = `SELECT a.id,a.tool_id,a.tool_name,r.username,COALESCE(p.username,'管理员'),
  CASE WHEN a.status='pending' AND a.expires_at<=now() THEN 'expired' ELSE a.status END,
- COALESCE(a.status='pending' AND a.expires_at>now() AND (a.approver_id=$1 OR (a.approver_id IS NULL AND $2)),false),
+ COALESCE(a.status='pending' AND a.expires_at>now() AND (a.approver_id=$1 OR $2),false),
  COALESCE(d.username,''),a.created_at,a.expires_at,a.decided_at,a.finished_at,%s
  FROM approvals a JOIN users r ON r.id=a.requester_id LEFT JOIN users p ON p.id=a.approver_id LEFT JOIN users d ON d.id=a.decided_by
- WHERE (a.requester_id=$1 OR a.approver_id=$1 OR (a.approver_id IS NULL AND $2))`
+ WHERE (a.requester_id=$1 OR a.approver_id=$1 OR $2)`
 
 type scanner interface{ Scan(...any) error }
 
@@ -300,7 +300,7 @@ func (a *App) decide(w http.ResponseWriter, r *http.Request) {
 	var hash, sealed []byte
 	err = a.db.QueryRow(r.Context(), `UPDATE approvals SET status=$1,decided_by=$2,decided_at=now(),
  finished_at=CASE WHEN $1='rejected' THEN now() END
- WHERE id=$3 AND status='pending' AND expires_at>now() AND (approver_id=$2 OR (approver_id IS NULL AND $4))
+ WHERE id=$3 AND status='pending' AND expires_at>now() AND (approver_id=$2 OR $4)
  RETURNING tool_id,requester_id,definition_hash,arguments`, next, u.ID, id, u.Role == "admin").Scan(&toolID, &requesterID, &hash, &sealed)
 	if err != nil {
 		if !isNotFound(err) {

@@ -163,7 +163,16 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 	if _, err = tx.Exec(ctx, schema+approvalSchema+grafanaSchema); err != nil {
 		return nil, err
 	}
-	if _, err = tx.Exec(ctx, "INSERT INTO users(username,role) VALUES($1,'admin') ON CONFLICT(username) DO NOTHING", cfg.AdminUsername); err != nil {
+	var exists bool
+	if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM users WHERE username=$1)", cfg.AdminUsername).Scan(&exists); err != nil {
+		return nil, err
+	}
+	// 已存在的同名账户提升为管理员；管理员无法在界面重新启用，故同时解除停用。
+	if !exists {
+		if _, err = tx.Exec(ctx, "INSERT INTO users(username,role) VALUES($1,'admin')", cfg.AdminUsername); err != nil {
+			return nil, err
+		}
+	} else if _, err = tx.Exec(ctx, "UPDATE users SET role='admin',disabled=false WHERE username=$1", cfg.AdminUsername); err != nil {
 		return nil, err
 	}
 	if err = tx.Commit(ctx); err != nil {

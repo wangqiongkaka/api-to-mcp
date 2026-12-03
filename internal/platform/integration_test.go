@@ -381,7 +381,13 @@ func TestPlatformIntegration(t *testing.T) {
 		call := map[string]any{"arguments": args, "raw": true}
 		publicName := fmt.Sprintf("%s.public.%d", mapped.Name, shared.ID)
 		check(bob, "PATCH", ownPath+"/visibility", share, nil, 403)
-		check(admin, "PATCH", ownPath+"/visibility", share, nil, 404)
+		var visibility map[string]bool
+		check(admin, "PATCH", ownPath+"/visibility", share, &visibility, 200)
+		if !visibility["public"] {
+			t.Fatal("管理员未能将他人接口设为公共")
+		}
+		check(admin, "PATCH", ownPath+"/visibility", map[string]bool{"public": false}, nil, 200)
+		check(admin, "PATCH", "/api/tools/999999999/visibility", share, nil, 404)
 		check(admin, "PATCH", sharedPath+"/visibility", map[string]bool{}, nil, 400)
 		check(admin, "PATCH", sharedPath+"/visibility", share, nil, 200)
 		check(bob, "POST", ownPath+"/publish", publish, nil, 200)
@@ -556,8 +562,11 @@ func TestPlatformIntegration(t *testing.T) {
 			t.Fatalf("申请人看到的审批单错误：%+v", items)
 		}
 		decide(alice, first, true, 409)
-		decide(admin, first, true, 404)
-		var detail Approval
+		var adminDetail, detail Approval
+		check(admin, "GET", fmt.Sprintf("/api/approvals/%d", first), nil, &adminDetail, 200)
+		if !adminDetail.CanDecide || adminDetail.Request == nil {
+			t.Fatalf("管理员应能处理指定用户审批的审批单并看到最终请求：%+v", adminDetail)
+		}
 		check(bob, "GET", fmt.Sprintf("/api/approvals/%d", first), nil, &detail, 200)
 		if !detail.CanDecide || !strings.Contains(string(detail.Arguments), "192.0.2.9") || detail.Request != nil || detail.Method != "POST" || detail.Purpose != write.Description {
 			t.Fatalf("审批人详情错误：%+v", detail)
@@ -603,6 +612,15 @@ func TestPlatformIntegration(t *testing.T) {
 		}
 		own := submit(session, write.Name, map[string]any{"host_ip": "192.0.2.14"})
 		decide(bob, own, true, 404)
+		byAdmin := submit(session, write.Name, map[string]any{"host_ip": "192.0.2.19"})
+		var adminList []Approval
+		check(admin, "GET", "/api/approvals", nil, &adminList, 200)
+		if !slices.ContainsFunc(adminList, func(item Approval) bool { return item.ID == byAdmin && item.CanDecide }) {
+			t.Fatal("管理员看不到或无法处理本人审批类型的审批单")
+		}
+		if item := decide(admin, byAdmin, false, 200); item.Status != "rejected" || item.DecidedBy != "admin" {
+			t.Fatalf("管理员处理他人审批单失败：%+v", item)
+		}
 		if item := decide(alice, own, true, 200); item.Status != "executed" || approvedCalls.Load() != 3 {
 			t.Fatalf("本人审批未执行：%+v", item)
 		}
@@ -646,8 +664,24 @@ func TestPlatformIntegration(t *testing.T) {
 			t.Fatalf("删除接口后审批记录丢失：%+v", detail)
 		}
 	})
-	if code := jsonRequest(t, alice, "DELETE", fmt.Sprintf("%s/api/tokens/%d", server.URL, token.ID), nil, nil); code != 200 {
-		t.Fatal(code)
+	type tokenItem struct {
+		ID    int64  `json:"id"`
+		Owner string `json:"owner"`
+	}
+	var bobTokens, adminTokens []tokenItem
+	jsonRequest(t, bob, "GET", server.URL+"/api/tokens", nil, &bobTokens)
+	if slices.ContainsFunc(bobTokens, func(item tokenItem) bool { return item.Owner != "bob" }) {
+		t.Fatal("成员可看到他人令牌")
+	}
+	if code := jsonRequest(t, bob, "DELETE", fmt.Sprintf("%s/api/tokens/%d", server.URL, token.ID), nil, nil); code != 404 {
+		t.Fatal("成员可撤销他人令牌")
+	}
+	jsonRequest(t, admin, "GET", server.URL+"/api/tokens", nil, &adminTokens)
+	if !slices.ContainsFunc(adminTokens, func(item tokenItem) bool { return item.ID == token.ID && item.Owner == "alice" }) {
+		t.Fatal("管理员看不到他人令牌")
+	}
+	if code := jsonRequest(t, admin, "DELETE", fmt.Sprintf("%s/api/tokens/%d", server.URL, token.ID), nil, nil); code != 200 {
+		t.Fatal("管理员无法撤销他人令牌：", code)
 	}
 	if _, err = session.ListTools(ctx, nil); err == nil {
 		t.Fatal("被撤销的 MCP 令牌仍然有效")
@@ -670,7 +704,28 @@ func TestPlatformIntegration(t *testing.T) {
 	if code := jsonRequest(t, admin, "PATCH", server.URL+"/api/users/1", map[string]bool{"disabled": true}, nil); code != 400 {
 		t.Fatal("受保护管理员可被停用")
 	}
-
+	// ADMIN_USERNAME 指向已注册且被停用的成员时，启动后该账户提升为管理员并恢复可用；原管理员保留。
+	if code := jsonRequest(t, admin, "PATCH", fmt.Sprintf("%s/api/users/%d", server.URL, bobUser.ID), map[string]bool{"disabled": true}, nil); code != 200 {
+		t.Fatal(code)
+	}
+	if code := jsonRequest(t, bob, "GET", server.URL+"/api/user/me", nil, nil); code != 403 {
+		t.Fatal("停用成员仍可登录")
+	}
+	promotedCfg := cfg
+	promotedCfg.AdminUsername = "bob"
+	promoted, err := New(ctx, promotedCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	promoted.Close()
+	var me User
+	loginSSO(t, bob, server.URL, "bob", "1002", cfg.SSOSecretSalt, &me)
+	if me.Role != "admin" {
+		t.Fatalf("ADMIN_USERNAME 对应的已有账户未提升为管理员：%+v", me)
+	}
+	if code := jsonRequest(t, admin, "GET", server.URL+"/api/user/me", nil, &me); code != 200 || me.Role != "admin" {
+		t.Fatal("原管理员被降级")
+	}
 }
 
 func TestGrafanaIntegration(t *testing.T) {
