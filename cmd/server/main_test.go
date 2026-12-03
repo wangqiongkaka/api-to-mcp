@@ -38,7 +38,7 @@ func TestInitEnvPreservesSecrets(t *testing.T) {
 	if info.Mode().Perm() != 0600 {
 		t.Fatal("配置文件权限不安全")
 	}
-	if !strings.Contains(string(before), "ENCRYPTION_KEY=") || !strings.Contains(string(before), "ADMIN_PASSWORD=") {
+	if !strings.Contains(string(before), "ENCRYPTION_KEY=") || !strings.Contains(string(before), "SSO_SECRET_SALT=\nPUBLIC_URL=\n") || !strings.Contains(string(before), "ADMIN_USERNAME=\n") || strings.Contains(string(before), "ADMIN_PASSWORD=") {
 		t.Fatal("初始化配置不完整")
 	}
 }

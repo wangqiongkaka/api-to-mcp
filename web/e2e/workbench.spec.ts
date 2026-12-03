@@ -1,39 +1,15 @@
 import { test, expect } from "@playwright/test";
-import type { Page } from "@playwright/test";
-import { readFileSync } from "node:fs";
+import { loginSSO, ssoAdminUsername } from "./sso";
 import { resolve } from "node:path";
-
-const envConfig = Object.fromEntries(
-  readFileSync(resolve(import.meta.dirname, "../../.env"), "utf8")
-    .split("\n")
-    .filter((line) => line && !line.startsWith("#"))
-    .map((line) => {
-      const at = line.indexOf("=");
-      return [line.slice(0, at), line.slice(at + 1)];
-    }),
-);
 
 const screenshot = (name: string) =>
   resolve(import.meta.dirname, "../../docs/screenshots", name);
 
-async function registerMember(page: Page) {
-  await page.getByRole("button", { name: "创建账户", exact: true }).click();
-  await page.getByLabel("用户名", { exact: true }).fill(`browser_${Date.now()}`);
-  await page.getByLabel("密码", { exact: true }).fill("browser-test-password-123");
-  await page.getByRole("button", { name: "注册并进入工作台" }).click();
-  await expect(page.getByRole("heading", { name: "接口库" })).toBeVisible();
-}
-
-test("注册、配置、调试、发布、导出和令牌管理", async ({ page }) => {
+test("SSO 登录、配置、调试、发布、导出和令牌管理", async ({ page }) => {
   const consoleErrors: string[] = [];
   page.on("pageerror", (error) => consoleErrors.push(error.message));
-  await page.goto("/");
-  await expect(page.getByRole("heading", { name: "欢迎回来" })).toBeVisible();
-  await page.screenshot({
-    path: screenshot("login-desktop.png"),
-    fullPage: true,
-  });
-  await registerMember(page);
+  await loginSSO(page);
+  await page.screenshot({ path: screenshot("sso-workspace-desktop.png"), fullPage: true });
   await expect(
     page.getByRole("button", { name: "用户管理", exact: true }),
   ).toHaveCount(0);
@@ -134,14 +110,12 @@ test("注册、配置、调试、发布、导出和令牌管理", async ({ page 
   await expect(
     page.getByRole("heading", { name: "你的第一个 AI 工具，从这里开始" }),
   ).toBeVisible();
-  await page.getByRole("button", { name: "退出登录", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "欢迎回来" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "退出登录", exact: true })).toHaveCount(0);
   expect(consoleErrors).toEqual([]);
 });
 
 test("从原始调试响应多选字段并预览自定义输出", async ({ page }, testInfo) => {
-  await page.goto("/");
-  await registerMember(page);
+  await loginSSO(page);
   await page.getByRole("button", { name: "使用 Pod 查询示例" }).click();
   await page.getByLabel("接口地址", { exact: true }).fill("http://127.0.0.1:8099/pods");
   const output = page.getByRole("region", { name: "输出字段" });
@@ -232,8 +206,7 @@ test("从原始调试响应多选字段并预览自定义输出", async ({ page 
 });
 
 test("请求体配置按需展开并保留已保存的模板", async ({ page }) => {
-  await page.goto("/");
-  await registerMember(page);
+  await loginSSO(page);
   await page.getByRole("button", { name: "新建接口" }).click();
   await page.getByLabel("工具名称").fill("searchItems");
   await page.getByLabel("用途描述").fill("按编号搜索条目");
@@ -303,8 +276,7 @@ test("请求体配置按需展开并保留已保存的模板", async ({ page }) 
 });
 
 test("从嵌套请求体模板生成参数并调试", async ({ page }) => {
-  await page.goto("/");
-  await registerMember(page);
+  await loginSSO(page);
   await page.getByRole("button", { name: "新建接口" }).click();
   await page.getByLabel("工具名称").fill("searchInventory");
   await page.getByLabel("用途描述").fill("按 IP 和机房搜索条目");
@@ -363,8 +335,7 @@ test("从嵌套请求体模板生成参数并调试", async ({ page }) => {
 });
 
 test("至少填写一个指定筛选参数才能调试", async ({ page }, testInfo) => {
-  await page.goto("/");
-  await registerMember(page);
+  await loginSSO(page);
   const created = await page.request.post("/api/tools", {
     data: {
       name: "searchByFilter",
@@ -472,8 +443,7 @@ test("至少填写一个指定筛选参数才能调试", async ({ page }, testIn
 test("开启调用审批后由页面批准并执行 MCP 调用", async ({ page }) => {
   const consoleErrors: string[] = [];
   page.on("pageerror", (error) => consoleErrors.push(error.message));
-  await page.goto("/");
-  await registerMember(page);
+  await loginSSO(page);
   await page.getByRole("button", { name: "使用 Pod 查询示例" }).click();
   await page.getByLabel("接口地址", { exact: true }).fill("http://127.0.0.1:8099/pods");
   await page.getByLabel("MCP 调用需审批").check();
@@ -520,14 +490,11 @@ test("开启调用审批后由页面批准并执行 MCP 调用", async ({ page }
 });
 
 test("管理员配置 Grafana 连接并创建多条查询工具与调试发布", async ({ page }, testInfo) => {
+  test.setTimeout(120_000);
   const consoleErrors: string[] = [];
   page.on("pageerror", (error) => consoleErrors.push(error.message));
 
-  await page.goto("/");
-  await page.getByLabel("用户名", { exact: true }).fill(envConfig.ADMIN_USERNAME || "admin");
-  await page.getByLabel("密码", { exact: true }).fill(envConfig.ADMIN_PASSWORD!);
-  await page.getByRole("button", { name: "登录工作台" }).click();
-  await expect(page.getByRole("heading", { name: "接口库" })).toBeVisible();
+  await loginSSO(page, ssoAdminUsername, "e2e-admin");
 
   const connName = `测试 Grafana ${Date.now()}`;
   await page.getByRole("button", { name: /Grafana 连接/ }).click();
@@ -796,15 +763,11 @@ test("管理员配置 Grafana 连接并创建多条查询工具与调试发布",
   expect(consoleErrors).toEqual([]);
 });
 
-test("SQL 日志查询须使用 {{maxLines}} 限制条数并触发截断提示", async ({ page }, testInfo) => {
+test("SQL 日志查询自动或显式限制条数并触发截断提示", async ({ page }, testInfo) => {
   const consoleErrors: string[] = [];
   page.on("pageerror", (error) => consoleErrors.push(error.message));
 
-  await page.goto("/");
-  await page.getByLabel("用户名", { exact: true }).fill(envConfig.ADMIN_USERNAME || "admin");
-  await page.getByLabel("密码", { exact: true }).fill(envConfig.ADMIN_PASSWORD!);
-  await page.getByRole("button", { name: "登录工作台" }).click();
-  await expect(page.getByRole("heading", { name: "接口库" })).toBeVisible();
+  await loginSSO(page, ssoAdminUsername, "e2e-admin");
 
   const connName = `SQL 日志测试 ${Date.now()}`;
   await page.getByRole("button", { name: /Grafana 连接/ }).click();
@@ -828,15 +791,22 @@ test("SQL 日志查询须使用 {{maxLines}} 限制条数并触发截断提示",
   await page.getByLabel("查询 A 数据类型").selectOption("logs");
 
   await expect(page.getByLabel("最大返回条数（选填）")).toBeVisible();
-  await expect(page.getByText(/SQL 日志查询须在语句中使用/)).toBeVisible();
+  await expect(page.getByText(/无需手写 LIMIT/)).toBeVisible();
 
-  // 未引用 {{maxLines}} 时拒绝保存
+  // 固定 LIMIT 会与自动追加重复，仍须拒绝保存
   await page.getByLabel("查询 A 语句").fill("SELECT * FROM logs LIMIT 10");
   await page.getByRole("button", { name: "保存草稿" }).click();
-  await expect(page.getByRole("alert")).toContainText("请在查询语句中使用 {{maxLines}} 限制返回条数");
+  await expect(page.getByRole("alert")).toContainText("末尾已有 LIMIT");
+
+  await page.getByLabel("最大返回条数（选填）").fill("1");
+  await page.getByLabel("查询 A 语句").fill("SELECT * FROM logs");
+  await page.getByRole("button", { name: "保存草稿" }).click();
+  await expect(page.getByRole("button", { name: "发送请求" })).toBeEnabled();
+  await page.getByRole("button", { name: "发送请求" }).click();
+  await expect(page.getByText("HTTP 200", { exact: true })).toBeVisible();
+  await expect(page.locator(".call-result pre").first()).toContainText(/SELECT \* FROM logs(?:\\n|\s+)LIMIT 1/);
 
   // 使用 {{maxLines}} 后可正常保存，且不会加入变量参数映射表
-  await page.getByLabel("最大返回条数（选填）").fill("1");
   await page.getByLabel("查询 A 语句").fill("SELECT * FROM logs LIMIT {{maxLines}}");
   await expect(page.getByLabel("参数 1 名称")).toHaveCount(0);
   await page.getByRole("button", { name: "保存草稿" }).click();
@@ -854,11 +824,7 @@ test("日志增强：SQL/VL 数组参数与行过滤、多行去重预览", asyn
   const consoleErrors: string[] = [];
   page.on("pageerror", (error) => consoleErrors.push(error.message));
 
-  await page.goto("/");
-  await page.getByLabel("用户名", { exact: true }).fill(envConfig.ADMIN_USERNAME || "admin");
-  await page.getByLabel("密码", { exact: true }).fill(envConfig.ADMIN_PASSWORD!);
-  await page.getByRole("button", { name: "登录工作台" }).click();
-  await expect(page.getByRole("heading", { name: "接口库" })).toBeVisible();
+  await loginSSO(page, ssoAdminUsername, "e2e-admin");
 
   const connName = `日志增强 ${Date.now()}`;
   await page.getByRole("button", { name: /Grafana 连接/ }).click();

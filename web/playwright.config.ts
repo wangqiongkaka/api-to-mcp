@@ -1,6 +1,7 @@
 import { defineConfig } from "@playwright/test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { ssoTestSalt, ssoAdminUsername } from "./e2e/sso";
 
 const root = resolve(import.meta.dirname, "..");
 const config = Object.fromEntries(
@@ -40,6 +41,9 @@ export default defineConfig({
       reuseExistingServer: false,
       env: {
         APP_ADDR: "127.0.0.1:8089",
+        SSO_SECRET_SALT: ssoTestSalt,
+        ADMIN_USERNAME: ssoAdminUsername,
+        PUBLIC_URL: "http://127.0.0.1:8089",
         DATABASE_URL: database.toString(),
         UPSTREAM_ORIGINS: "http://127.0.0.1:8099",
       },

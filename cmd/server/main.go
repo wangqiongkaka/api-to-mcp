@@ -42,7 +42,7 @@ func main() {
 		if err := initEnv(target); err != nil {
 			log.Fatal(err)
 		}
-		fmt.Printf("已创建 %s（权限 0600）。初始管理员密码保存在 ADMIN_PASSWORD；请妥善保管配置文件。\n", target)
+		fmt.Printf("已创建 %s（权限 0600）。请填写 SSO_SECRET_SALT、ADMIN_USERNAME 和 PUBLIC_URL 后启动。\n", target)
 		return
 	}
 	if err := loadConfigFile(trimmedConfig, explicitConfig); err != nil {
@@ -51,7 +51,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	startup, cancel := context.WithTimeout(ctx, 15*time.Second)
-	a, err := platform.New(startup, platform.Config{DatabaseURL: os.Getenv("DATABASE_URL"), EncryptionKey: os.Getenv("ENCRYPTION_KEY"), AdminUsername: env("ADMIN_USERNAME", "admin"), AdminPassword: os.Getenv("ADMIN_PASSWORD"), AllowedOrigins: strings.Split(os.Getenv("UPSTREAM_ORIGINS"), ","), SecureCookies: os.Getenv("COOKIE_SECURE") == "true", WebDist: env("WEB_DIST", "web/dist"), FeishuWebhookURL: os.Getenv("FEISHU_WEBHOOK_URL"), FeishuWebhookSecret: os.Getenv("FEISHU_WEBHOOK_SECRET"), PublicURL: os.Getenv("PUBLIC_URL")})
+	a, err := platform.New(startup, platform.Config{DatabaseURL: os.Getenv("DATABASE_URL"), EncryptionKey: os.Getenv("ENCRYPTION_KEY"), AdminUsername: os.Getenv("ADMIN_USERNAME"), SSOSecretSalt: os.Getenv("SSO_SECRET_SALT"), AllowedOrigins: strings.Split(os.Getenv("UPSTREAM_ORIGINS"), ","), WebDist: env("WEB_DIST", "web/dist"), FeishuWebhookURL: os.Getenv("FEISHU_WEBHOOK_URL"), FeishuWebhookSecret: os.Getenv("FEISHU_WEBHOOK_SECRET"), PublicURL: os.Getenv("PUBLIC_URL")})
 	cancel()
 	if err != nil {
 		log.Fatal(err)
@@ -134,15 +134,11 @@ func initEnv(path string) error {
 	if _, err := rand.Read(key); err != nil {
 		return err
 	}
-	password := make([]byte, 18)
-	if _, err := rand.Read(password); err != nil {
-		return err
-	}
 	dbPassword := make([]byte, 18)
 	if _, err := rand.Read(dbPassword); err != nil {
 		return err
 	}
-	data := fmt.Sprintf("APP_ADDR=127.0.0.1:8088\nDB_PASSWORD=%s\nDATABASE_URL=postgres://api_mcp:%s@127.0.0.1:55432/api_to_mcp?sslmode=disable\nENCRYPTION_KEY=%s\nADMIN_USERNAME=admin\nADMIN_PASSWORD=%s\nUPSTREAM_ORIGINS=http://10.12.72.42:9007\nCOOKIE_SECURE=false\nWEB_DIST=web/dist\n", hex.EncodeToString(dbPassword), hex.EncodeToString(dbPassword), base64.StdEncoding.EncodeToString(key), hex.EncodeToString(password))
+	data := fmt.Sprintf("APP_ADDR=127.0.0.1:8088\nDB_PASSWORD=%s\nDATABASE_URL=postgres://api_mcp:%s@127.0.0.1:55432/api_to_mcp?sslmode=disable\nENCRYPTION_KEY=%s\nADMIN_USERNAME=\nSSO_SECRET_SALT=\nPUBLIC_URL=\nUPSTREAM_ORIGINS=http://10.12.72.42:9007\nWEB_DIST=web/dist\n", hex.EncodeToString(dbPassword), hex.EncodeToString(dbPassword), base64.StdEncoding.EncodeToString(key))
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return fmt.Errorf("创建配置失败（不会覆盖已有文件）：%w", err)

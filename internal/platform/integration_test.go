@@ -49,6 +49,7 @@ func jsonRequest(t *testing.T, c *http.Client, method, address string, input, ou
 		t.Fatal(err)
 	}
 	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Accept", "application/json")
 	res, err := c.Do(r)
 	if err != nil {
 		t.Fatal(err)
@@ -130,7 +131,7 @@ func TestPlatformIntegration(t *testing.T) {
 		writeJSON(w, 200, map[string]any{"code": 0})
 	}))
 	defer feishu.Close()
-	cfg := Config{FeishuWebhookURL: feishu.URL + "/hook", FeishuWebhookSecret: "sign-secret", PublicURL: "https://workbench.example/", DatabaseURL: u.String(), EncryptionKey: base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32)), AdminUsername: "ADMIN", AdminPassword: "integration-admin-password", AllowedOrigins: []string{upstream.URL}, WebDist: t.TempDir()}
+	cfg := Config{FeishuWebhookURL: feishu.URL + "/hook", FeishuWebhookSecret: "sign-secret", PublicURL: "https://workbench.example/", DatabaseURL: u.String(), EncryptionKey: base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32)), AdminUsername: "admin", SSOSecretSalt: "integration-sso-salt", AllowedOrigins: []string{upstream.URL}, WebDist: t.TempDir()}
 	a, err := New(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -144,23 +145,39 @@ func TestPlatformIntegration(t *testing.T) {
 	}
 	alice, bob, admin := client(), client(), client()
 	var aliceUser, bobUser User
-	if code := jsonRequest(t, alice, "POST", server.URL+"/api/auth/register", map[string]any{"username": "alice", "password": "alice-password-123"}, &aliceUser); code != 200 || aliceUser.Role != "member" {
-		t.Fatalf("注册失败：%d", code)
+	var legacyID int64
+	if err := a.db.QueryRow(ctx, "INSERT INTO users(username,password_hash,role) VALUES('alice','legacy-hash','member') RETURNING id").Scan(&legacyID); err != nil {
+		t.Fatal(err)
 	}
-	if code := jsonRequest(t, bob, "POST", server.URL+"/api/auth/register", map[string]any{"username": "bob", "password": "bob-password-123"}, &bobUser); code != 200 {
-		t.Fatal(code)
-	}
-	if code := jsonRequest(t, admin, "POST", server.URL+"/api/auth/login", map[string]any{"username": "admin", "password": cfg.AdminPassword}, nil); code != 200 {
-		t.Fatal(code)
+	loginSSO(t, alice, server.URL, "alice", "1001", cfg.SSOSecretSalt, &aliceUser)
+	loginSSO(t, bob, server.URL, "bob", "1002", cfg.SSOSecretSalt, &bobUser)
+	loginSSO(t, admin, server.URL, "admin", "1000", cfg.SSOSecretSalt, nil)
+	if aliceUser.ID != legacyID || aliceUser.Role != "member" {
+		t.Fatal("同名账号的数据关联或角色未保留")
 	}
 	if code := jsonRequest(t, client(), "GET", server.URL+"/api/tools", nil, nil); code != 401 {
 		t.Fatal("未登录请求未被拦截")
 	}
-	if code := jsonRequest(t, client(), "POST", server.URL+"/api/auth/register", map[string]any{"username": "intruder", "password": "intruder-password-123", "role": "admin"}, nil); code != 400 {
-		t.Fatal("注册请求可指定管理员权限")
+	for _, path := range []string{"/api/auth/register", "/api/auth/login", "/api/auth/logout"} {
+		if code := jsonRequest(t, admin, "POST", server.URL+path, map[string]string{"username": "intruder", "password": "irrelevant"}, nil); code != 404 {
+			t.Fatalf("旧认证接口仍可调用：%s %d", path, code)
+		}
 	}
-	if code := jsonRequest(t, client(), "POST", server.URL+"/api/auth/login", map[string]any{"username": "alice", "password": "wrong-password-123"}, nil); code != 401 {
-		t.Fatal("错误密码被接受")
+	impostor := client()
+	setSSOCookies(t, impostor, server.URL, "alice", "9999", cfg.SSOSecretSalt)
+	if code := jsonRequest(t, impostor, "GET", server.URL+"/api/user/me", nil, nil); code != 403 {
+		t.Fatal("不同 SSO ID 可接管已关联账号")
+	}
+	renamed := client()
+	setSSOCookies(t, renamed, server.URL, "renamed", "1001", cfg.SSOSecretSalt)
+	if code := jsonRequest(t, renamed, "GET", server.URL+"/api/user/me", nil, nil); code != 403 {
+		t.Fatal("同一 SSO ID 可绑定多个本地账号")
+	}
+	chinese := client()
+	var chineseUser User
+	loginSSO(t, chinese, server.URL, "张三", "1003", cfg.SSOSecretSalt, &chineseUser)
+	if chineseUser.Username != "张三" || chineseUser.Role != "member" || chineseUser.UserID != "1003" {
+		t.Fatal("中文 SSO 用户解析失败")
 	}
 	d := sampleDefinition()
 	d.URL = upstream.URL + "/pods"
@@ -482,7 +499,7 @@ func TestPlatformIntegration(t *testing.T) {
 		check(alice, "POST", "/api/tools", write, nil, 400)
 		write.Approval = &ApprovalRule{Approver: "user", ApproverName: "nobody"}
 		check(alice, "POST", "/api/tools", write, nil, 400)
-		write.Approval = &ApprovalRule{Approver: "user", ApproverName: " BOB "}
+		write.Approval = &ApprovalRule{Approver: "user", ApproverName: " bob "}
 		var record ToolRecord
 		check(alice, "POST", "/api/tools", write, &record, 201)
 		if record.Approval == nil || record.Approval.ApproverName != "bob" {
@@ -640,7 +657,7 @@ func TestPlatformIntegration(t *testing.T) {
 	if code := jsonRequest(t, admin, "PATCH", fmt.Sprintf("%s/api/users/%d", server.URL, aliceUser.ID), map[string]bool{"disabled": true}, nil); code != 200 {
 		t.Fatal(code)
 	}
-	if code := jsonRequest(t, alice, "GET", server.URL+"/api/me", nil, nil); code != 401 {
+	if code := jsonRequest(t, alice, "GET", server.URL+"/api/me", nil, nil); code != 403 {
 		t.Fatal("停用用户的会话仍有效")
 	}
 	if _, err = disabledSession.ListTools(ctx, nil); err == nil {
@@ -653,12 +670,7 @@ func TestPlatformIntegration(t *testing.T) {
 	if code := jsonRequest(t, admin, "PATCH", server.URL+"/api/users/1", map[string]bool{"disabled": true}, nil); code != 400 {
 		t.Fatal("受保护管理员可被停用")
 	}
-	if code := jsonRequest(t, bob, "POST", server.URL+"/api/auth/logout", map[string]any{}, nil); code != 200 {
-		t.Fatal(code)
-	}
-	if code := jsonRequest(t, bob, "GET", server.URL+"/api/me", nil, nil); code != 401 {
-		t.Fatal("退出登录未撤销会话")
-	}
+
 }
 
 func TestGrafanaIntegration(t *testing.T) {
@@ -801,7 +813,8 @@ func TestGrafanaIntegration(t *testing.T) {
 		DatabaseURL:    u.String(),
 		EncryptionKey:  base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{9}, 32)),
 		AdminUsername:  "admin",
-		AdminPassword:  "grafana-admin-password",
+		SSOSecretSalt:  "grafana-sso-salt",
+		PublicURL:      "https://workbench.example",
 		AllowedOrigins: []string{grafana.URL},
 		WebDist:        t.TempDir(),
 	}
@@ -818,12 +831,8 @@ func TestGrafanaIntegration(t *testing.T) {
 		return &http.Client{Jar: jar, Timeout: 10 * time.Second}
 	}
 	admin, member := newClient(), newClient()
-	if code := jsonRequest(t, admin, "POST", server.URL+"/api/auth/login", map[string]string{"username": "admin", "password": "grafana-admin-password"}, nil); code != 200 {
-		t.Fatalf("管理员登录失败：%d", code)
-	}
-	if code := jsonRequest(t, member, "POST", server.URL+"/api/auth/register", map[string]string{"username": "alice", "password": "alice-password-123"}, nil); code != 200 {
-		t.Fatalf("成员注册失败：%d", code)
-	}
+	loginSSO(t, admin, server.URL, "admin", "1000", cfg.SSOSecretSalt, nil)
+	loginSSO(t, member, server.URL, "alice", "1001", cfg.SSOSecretSalt, nil)
 
 	// 普通成员不能创建连接
 	if code := jsonRequest(t, member, "POST", server.URL+"/api/grafana/connections", map[string]any{

@@ -2,27 +2,69 @@ package platform
 
 import (
 	"context"
+	"crypto/sha1"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
-	"time"
+	"unicode"
+	"unicode/utf8"
 
-	"errors"
 	"github.com/jackc/pgx/v5/pgconn"
-	"golang.org/x/crypto/bcrypt"
 )
 
 type userKey struct{}
-type attempt struct {
-	Count int
-	Until time.Time
+
+const ssoLoginURL = "https://s.sysop.yy.com/login.html"
+
+func validSSOIdentity(value string) bool {
+	return value != "" && len(value) <= 512 && utf8.ValidString(value) &&
+		strings.TrimSpace(value) == value && !strings.Contains(value, "|") &&
+		!strings.ContainsFunc(value, unicode.IsControl)
 }
 
-var usernamePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{2,31}$`)
+func (a *App) ssoIdentity(r *http.Request) (string, string, bool) {
+	values := make([]string, 3)
+	for i, name := range []string{"sysop_privilege_user_name", "sysop_privilege_user_id", "sysop_privilege_idcode"} {
+		cookie, err := r.Cookie(name)
+		if err != nil || len(cookie.Value) > 2048 {
+			return "", "", false
+		}
+		values[i], err = url.QueryUnescape(cookie.Value)
+		if err != nil {
+			return "", "", false
+		}
+	}
+	if a.ssoSecretSalt == "" || !validSSOIdentity(values[0]) || !validSSOIdentity(values[1]) {
+		return "", "", false
+	}
+	// YY SSO 协议要求 SHA-1 大写十六进制，不能替换为其他摘要算法。
+	sum := sha1.Sum([]byte(values[0] + "|" + values[1] + a.ssoSecretSalt))
+	expected := strings.ToUpper(hex.EncodeToString(sum[:]))
+	return values[0], values[1], subtle.ConstantTimeCompare([]byte(expected), []byte(values[2])) == 1
+}
+
+func (a *App) loginURL(r *http.Request) string {
+	callback := a.publicURL + "/"
+	if !strings.HasPrefix(r.URL.Path, "/api/") {
+		// 只保留请求的相对路径，回调的源始终来自受信配置。
+		callback = a.publicURL + r.URL.RequestURI()
+	}
+	return ssoLoginURL + "?" + url.Values{"callback": {callback}}.Encode()
+}
+
+func (a *App) unauthorized(w http.ResponseWriter, r *http.Request) {
+	loginURL := a.loginURL(r)
+	if strings.HasPrefix(r.URL.Path, "/api/") || strings.EqualFold(r.Header.Get("X-Requested-With"), "XMLHttpRequest") || strings.Contains(r.Header.Get("Accept"), "application/json") {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"authenticated": false, "error": "unauthorized", "loginUrl": loginURL})
+		return
+	}
+	http.Redirect(w, r, loginURL, http.StatusFound)
+}
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -57,109 +99,43 @@ func currentUser(r *http.Request) User { return r.Context().Value(userKey{}).(Us
 
 func (a *App) requireUser(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		cookie, err := r.Cookie("api_mcp_session")
-		if err != nil || len(cookie.Value) > 128 {
-			fail(w, 401, "请先登录")
+		username, userID, valid := a.ssoIdentity(r)
+		if !valid {
+			a.unauthorized(w, r)
 			return
 		}
 		var u User
-		err = a.db.QueryRow(r.Context(), `SELECT u.id,u.username,u.role,u.disabled FROM sessions s
- JOIN users u ON u.id=s.user_id WHERE s.token_hash=$1 AND s.expires_at > now() AND NOT u.disabled`, hashToken(cookie.Value)).Scan(&u.ID, &u.Username, &u.Role, &u.Disabled)
+		err := a.db.QueryRow(r.Context(), `SELECT id,username,role,disabled,COALESCE(sso_user_id,'') FROM users WHERE username=$1`, username).
+			Scan(&u.ID, &u.Username, &u.Role, &u.Disabled, &u.UserID)
+		if isNotFound(err) || (err == nil && u.UserID == "") {
+			// 首次按同名关联；绑定后不允许其他 SSO 用户 ID 接管原账号。
+			err = a.db.QueryRow(r.Context(), `INSERT INTO users(username,sso_user_id,role) VALUES($1,$2,'member')
+    ON CONFLICT(username) DO UPDATE SET sso_user_id=EXCLUDED.sso_user_id
+    WHERE users.sso_user_id IS NULL OR users.sso_user_id=EXCLUDED.sso_user_id
+    RETURNING id,username,role,disabled,sso_user_id`, username, userID).
+				Scan(&u.ID, &u.Username, &u.Role, &u.Disabled, &u.UserID)
+		}
+		if isNotFound(err) || isDuplicate(err) || (err == nil && u.UserID != userID) {
+			fail(w, 403, "SSO 身份与已关联账号不一致，请联系管理员")
+			return
+		}
 		if err != nil {
-			if isNotFound(err) {
-				fail(w, 401, "登录已失效，请重新登录")
-			} else {
-				fail(w, 503, "身份验证暂时不可用")
-			}
+			fail(w, 503, "身份验证暂时不可用")
+			return
+		}
+		if u.Disabled {
+			fail(w, 403, "账号已被停用，请联系管理员")
 			return
 		}
 		next(w, r.WithContext(context.WithValue(r.Context(), userKey{}, u)))
 	}
 }
 
-func (a *App) auth(w http.ResponseWriter, r *http.Request) {
-	if !a.allowAuth(r.RemoteAddr) {
-		fail(w, 429, "尝试过于频繁，请一分钟后再试")
-		return
-	}
-	var input struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
-	}
-	if !decode(w, r, &input) {
-		return
-	}
-	input.Username = strings.ToLower(strings.TrimSpace(input.Username))
-	if !usernamePattern.MatchString(input.Username) || len(input.Password) < 12 || len(input.Password) > 72 {
-		fail(w, 400, "用户名须为 3–32 位字母、数字、下划线或连字符且以字母开头；密码须为 12–72 字节")
-		return
-	}
-	var u User
-	var hash string
-	if r.URL.Path == "/api/auth/register" {
-		b, err := bcrypt.GenerateFromPassword([]byte(input.Password), 12)
-		if err != nil {
-			fail(w, 500, "密码处理失败")
-			return
-		}
-		err = a.db.QueryRow(r.Context(), "INSERT INTO users(username,password_hash,role) VALUES($1,$2,'member') RETURNING id,username,role,disabled", input.Username, string(b)).Scan(&u.ID, &u.Username, &u.Role, &u.Disabled)
-		if err != nil {
-			if isDuplicate(err) {
-				fail(w, 409, "用户名已存在")
-			} else {
-				fail(w, 500, "创建账户失败")
-			}
-			return
-		}
-	} else {
-		err := a.db.QueryRow(r.Context(), "SELECT id,username,role,disabled,password_hash FROM users WHERE username=$1", input.Username).Scan(&u.ID, &u.Username, &u.Role, &u.Disabled, &hash)
-		if err != nil && !isNotFound(err) {
-			fail(w, 503, "登录暂时不可用")
-			return
-		}
-		if err != nil {
-			hash = "$2a$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW"
-		}
-		passwordErr := bcrypt.CompareHashAndPassword([]byte(hash), []byte(input.Password))
-		if err != nil || u.Disabled || passwordErr != nil {
-			fail(w, 401, "用户名或密码错误，或账户已被停用")
-			return
-		}
-	}
-	token := randomToken()
-	_, err := a.db.Exec(r.Context(), "INSERT INTO sessions(token_hash,user_id,expires_at) VALUES($1,$2,$3)", hashToken(token), u.ID, time.Now().Add(24*time.Hour))
-	if err != nil {
-		fail(w, 500, "创建登录会话失败")
-		return
-	}
-	http.SetCookie(w, &http.Cookie{Name: "api_mcp_session", Value: token, Path: "/", HttpOnly: true, Secure: a.secureCookies, SameSite: http.SameSiteStrictMode, MaxAge: 86400})
-	writeJSON(w, 200, u)
-}
-
-func (a *App) allowAuth(remote string) bool {
-	ip, _, err := net.SplitHostPort(remote)
-	if err != nil {
-		ip = remote
-	}
-	a.limitMu.Lock()
-	defer a.limitMu.Unlock()
-	now := time.Now()
-	for key, item := range a.loginAttempts {
-		if now.After(item.Until) {
-			delete(a.loginAttempts, key)
-		}
-	}
-	item := a.loginAttempts[ip]
-	if item.Until.IsZero() {
-		item.Until = now.Add(time.Minute)
-	}
-	if item.Count >= 10 || len(a.loginAttempts) >= 10000 {
-		return false
-	}
-	item.Count++
-	// shortcut: 登录限流按进程内 IP 计数，多实例部署时改用共享限流。
-	a.loginAttempts[ip] = item
-	return true
+func (a *App) userMe(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, struct {
+		User
+		Authenticated bool `json:"authenticated"`
+	}{currentUser(r), true})
 }
 
 func isDuplicate(err error) bool {

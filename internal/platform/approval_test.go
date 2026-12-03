@@ -14,3 +14,13 @@ func TestApprovalOutcomeStatus(t *testing.T) {
 		}
 	}
 }
+
+func TestApprovalSSOUsername(t *testing.T) {
+	for _, name := range []string{"张三", "Alice.Ops@example.com"} {
+		rule := &ApprovalRule{Approver: "user", ApproverName: " " + name + " "}
+		rule.normalize()
+		if err := rule.validate(); err != nil || rule.ApproverName != name {
+			t.Fatalf("SSO 审批人用户名被修改或拒绝：%+v %v", rule, err)
+		}
+	}
+}

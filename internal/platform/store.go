@@ -15,21 +15,18 @@ import (
 	"net/url"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"golang.org/x/crypto/bcrypt"
 )
 
 type Config struct {
 	DatabaseURL    string
 	EncryptionKey  string
 	AdminUsername  string
-	AdminPassword  string
+	SSOSecretSalt  string
 	AllowedOrigins []string
-	SecureCookies  bool
 	WebDist        string
 	// 审批通知：飞书群自定义机器人 Webhook、可选签名密钥，以及消息中链接使用的工作台地址。
 	FeishuWebhookURL    string
@@ -39,6 +36,7 @@ type Config struct {
 
 type User struct {
 	ID       int64  `json:"id"`
+	UserID   string `json:"userId,omitempty"`
 	Username string `json:"username"`
 	Role     string `json:"role"`
 	Disabled bool   `json:"disabled"`
@@ -70,11 +68,9 @@ type App struct {
 	db            *pgxpool.Pool
 	cipher        cipher.AEAD
 	allowed       map[string]bool
-	secureCookies bool
+	ssoSecretSalt string
 	webDist       string
 	client        *http.Client
-	limitMu       sync.Mutex
-	loginAttempts map[string]attempt
 	notifyClient  *http.Client
 	feishuWebhook string
 	feishuSecret  string
@@ -87,10 +83,9 @@ CREATE TABLE IF NOT EXISTS users (
  password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','member')),
  disabled BOOLEAN NOT NULL DEFAULT false, created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE TABLE IF NOT EXISTS sessions (
- token_hash BYTEA PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
- expires_at TIMESTAMPTZ NOT NULL
-);
+ALTER TABLE users ALTER COLUMN password_hash SET DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS sso_user_id TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS users_sso_user_id_idx ON users(sso_user_id);
 CREATE TABLE IF NOT EXISTS tools (
  id BIGSERIAL PRIMARY KEY, owner_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
  name TEXT NOT NULL, definition BYTEA NOT NULL,
@@ -103,7 +98,6 @@ CREATE TABLE IF NOT EXISTS access_tokens (
  name TEXT NOT NULL, token_hash BYTEA UNIQUE NOT NULL, prefix TEXT NOT NULL,
  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS sessions_user_idx ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS tools_owner_idx ON tools(owner_id);
 CREATE INDEX IF NOT EXISTS access_tokens_user_idx ON access_tokens(user_id);
 `
@@ -138,9 +132,15 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 			return nil, fmt.Errorf("FEISHU_WEBHOOK_URL 必须是完整的 HTTP/HTTPS 地址")
 		}
 	}
-	cfg.AdminUsername = strings.ToLower(strings.TrimSpace(cfg.AdminUsername))
-	if !usernamePattern.MatchString(cfg.AdminUsername) || len(cfg.AdminPassword) < 12 || len(cfg.AdminPassword) > 72 {
-		return nil, fmt.Errorf("初始管理员用户名无效或密码长度不在 12–72 字节之间")
+	if !validSSOIdentity(cfg.AdminUsername) {
+		return nil, fmt.Errorf("ADMIN_USERNAME 必须填写初始管理员的准确 SSO 用户名")
+	}
+	if strings.TrimSpace(cfg.SSOSecretSalt) == "" {
+		return nil, fmt.Errorf("SSO_SECRET_SALT 必须配置为 YY SSO 的真实签名盐值")
+	}
+	publicURL, err := url.Parse(cfg.PublicURL)
+	if err != nil || publicURL.Hostname() == "" || (publicURL.Scheme != "https" && publicURL.Scheme != "http") || publicURL.User != nil || publicURL.RawQuery != "" || publicURL.Fragment != "" || strings.ContainsAny(cfg.PublicURL, "?#") || (publicURL.Path != "" && publicURL.Path != "/") {
+		return nil, fmt.Errorf("PUBLIC_URL 必须是工作台的完整 HTTP/HTTPS 源地址（不能包含路径、查询或片段）")
 	}
 	db, err := pgxpool.New(ctx, cfg.DatabaseURL)
 	if err != nil {
@@ -163,20 +163,7 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 	if _, err = tx.Exec(ctx, schema+approvalSchema+grafanaSchema); err != nil {
 		return nil, err
 	}
-	var exists bool
-	if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM users WHERE username=$1)", cfg.AdminUsername).Scan(&exists); err != nil {
-		return nil, err
-	}
-	if !exists {
-		hash, err := bcrypt.GenerateFromPassword([]byte(cfg.AdminPassword), 12)
-		if err != nil {
-			return nil, err
-		}
-		if _, err = tx.Exec(ctx, "INSERT INTO users(username,password_hash,role) VALUES($1,$2,'admin')", cfg.AdminUsername, string(hash)); err != nil {
-			return nil, err
-		}
-	}
-	if _, err = tx.Exec(ctx, "DELETE FROM sessions WHERE expires_at < now()"); err != nil {
+	if _, err = tx.Exec(ctx, "INSERT INTO users(username,role) VALUES($1,'admin') ON CONFLICT(username) DO NOTHING", cfg.AdminUsername); err != nil {
 		return nil, err
 	}
 	if err = tx.Commit(ctx); err != nil {
@@ -184,11 +171,11 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	a := &App{db: db, cipher: aead, allowed: allowed, secureCookies: cfg.SecureCookies, webDist: cfg.WebDist,
-		loginAttempts: map[string]attempt{}, client: &http.Client{Transport: transport,
+	a := &App{db: db, cipher: aead, allowed: allowed, ssoSecretSalt: cfg.SSOSecretSalt, webDist: cfg.WebDist,
+		client: &http.Client{Transport: transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		notifyClient: &http.Client{Timeout: 10 * time.Second}, feishuWebhook: cfg.FeishuWebhookURL,
-		feishuSecret: cfg.FeishuWebhookSecret, publicURL: strings.TrimRight(cfg.PublicURL, "/")}
+		feishuSecret: cfg.FeishuWebhookSecret, publicURL: publicURL.Scheme + "://" + publicURL.Host}
 	ok = true
 	return a, nil
 }

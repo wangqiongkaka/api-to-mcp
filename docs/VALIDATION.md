@@ -1,5 +1,33 @@
 # 开发验收记录
 
+## 2026-12-03：YY SSO 接入
+
+范围：完全替换本地密码登录及注册；首次按用户名精确关联旧账号并锁定 SSO 用户 ID；保留角色、禁用状态及业务数据关联，移除退出入口。部署配置与行为见 README 的 SSO 章节。
+
+已执行并通过：
+
+- `go test -race ./... -count=1 -json`，使用独立的 `api_to_mcp_test` PostgreSQL 数据库，183 项通过，未跳过；包含平台/MCP 和 Grafana 集成测试。
+- 签名缺失、错误、篡改、小写签名、错误盐值、中文及 URL 编码、账号绑定冲突、旧认证接口移除、API 401、页面 302、受信回调源、MCP Bearer Token 兼容及禁用用户。
+- `go vet ./...`、`git diff --check`。
+- `npm --prefix web run build`，含 TypeScript 检查及生产构建。
+- `go build -o .runtime/api-to-mcp-sso ./cmd/server`。
+- 无界面 Chrome 浏览器：7 项 SSO 用例和 9 项工作台用例均有通过结果，覆盖认证先行、401 跳转、302 回调、异常重试、禁用提示、本地偏好隔离，以及配置/试调用/发布/导出/令牌/审批/Grafana 原有流程。
+- 浏览器分轮执行：首轮 16 项中 12 项通过；修正登录跳转拦截、按钮定位、与主分支自动 LIMIT 行为不符的旧 SQL 断言，并将管理员长流程时限设为 120 秒。随后 SSO 7 项与管理员综合用例通过，最后单独复测 SQL 用例通过；没有重复运行其余已通过用例。SQL 修正仅涉及测试，未修改 SQL 功能。
+
+
+真实 YY SSO 未联调：按用户选择先完成代码与本地验证；待提供真实 `SSO_SECRET_SALT`、`ADMIN_USERNAME`、`PUBLIC_URL`，并确认 Cookie 域及回调许可后进行。测试仅使用独立测试盐值。未提交真实账号或凭据；首轮跳转测试曾加载真实登录页，现已改为直接核对 302 响应，其他登录跳转使用模拟页面。未提交、推送或部署。
+
+本次截图（已自行核对桌面和手机，未见溢出或重叠；长用户名单行省略并保留完整名称提示）：
+
+- [工作台桌面](screenshots/sso-workspace-desktop.png)
+- [工作台手机](screenshots/sso-workspace-mobile.png)
+- [认证服务异常桌面](screenshots/sso-unavailable-desktop.png)
+- [认证服务异常手机](screenshots/sso-unavailable-mobile.png)
+
+同步：当前 `yy` 分支已 fetch 并合并检查 `origin/main`（`8182add`），无需冲突处理；未提交、未推送，待合入远端主分支。
+
+## 历史验收：2026-11-14
+
 日期：2026-11-14。环境：macOS、Go 1.25.1、Node.js 24、Docker PostgreSQL 17、无界面 Chrome。
 
 ## 已通过

@@ -19,51 +19,41 @@ func (a *App) Handler() http.Handler {
 		}
 		writeJSON(w, 200, map[string]string{"status": "ok"})
 	})
-	mux.HandleFunc("POST /api/auth/register", a.auth)
-	mux.HandleFunc("POST /api/auth/login", a.auth)
-	mux.HandleFunc("POST /api/auth/logout", a.requireUser(func(w http.ResponseWriter, r *http.Request) {
-		cookie, _ := r.Cookie("api_mcp_session")
-		if _, err := a.db.Exec(r.Context(), "DELETE FROM sessions WHERE token_hash=$1", hashToken(cookie.Value)); err != nil {
-			fail(w, 500, "退出失败，请重试")
-			return
-		}
-		http.SetCookie(w, &http.Cookie{Name: "api_mcp_session", Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: a.secureCookies, SameSite: http.SameSiteStrictMode})
-		writeJSON(w, 200, map[string]bool{"ok": true})
-	}))
-	mux.HandleFunc("GET /api/me", a.requireUser(func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, currentUser(r)) }))
-	mux.HandleFunc("GET /api/settings", a.requireUser(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /api/user/me", a.userMe)
+	mux.HandleFunc("GET /api/me", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, currentUser(r)) })
+	mux.HandleFunc("GET /api/settings", func(w http.ResponseWriter, r *http.Request) {
 		origins := []string{}
 		for origin := range a.allowed {
 			origins = append(origins, origin)
 		}
 		sort.Strings(origins)
 		writeJSON(w, 200, map[string]any{"allowedOrigins": origins})
-	}))
-	mux.HandleFunc("GET /api/tools", a.requireUser(a.tools))
-	mux.HandleFunc("POST /api/tools", a.requireUser(a.tools))
-	mux.HandleFunc("PUT /api/tools/{id}", a.requireUser(a.tool))
-	mux.HandleFunc("DELETE /api/tools/{id}", a.requireUser(a.tool))
-	mux.HandleFunc("PATCH /api/tools/{id}/visibility", a.requireUser(a.visibility))
-	mux.HandleFunc("POST /api/tools/{id}/publish", a.requireUser(a.publish))
-	mux.HandleFunc("POST /api/tools/{id}/call", a.requireUser(a.call))
-	mux.HandleFunc("POST /api/output-preview", a.requireUser(outputPreview))
-	mux.HandleFunc("GET /api/tools/{id}/export", a.requireUser(a.export))
-	mux.HandleFunc("GET /api/approvals", a.requireUser(a.approvals))
-	mux.HandleFunc("GET /api/approvals/{id}", a.requireUser(a.approval))
-	mux.HandleFunc("POST /api/approvals/{id}/decision", a.requireUser(a.decide))
-	mux.HandleFunc("GET /api/grafana/datasource-types", a.requireUser(a.grafanaDatasourceTypes))
-	mux.HandleFunc("GET /api/grafana/connections", a.requireUser(a.grafanaConnections))
-	mux.HandleFunc("POST /api/grafana/connections", a.requireUser(a.grafanaConnections))
-	mux.HandleFunc("PUT /api/grafana/connections/{id}", a.requireUser(a.grafanaConnection))
-	mux.HandleFunc("DELETE /api/grafana/connections/{id}", a.requireUser(a.grafanaConnection))
-	mux.HandleFunc("POST /api/grafana/connections/{id}/test", a.requireUser(a.testGrafanaConnection))
-	mux.HandleFunc("GET /api/grafana/connections/{id}/datasources", a.requireUser(a.grafanaDatasources))
-	mux.HandleFunc("POST /api/grafana/log-processors/preview", a.requireUser(a.previewLogProcessors))
-	mux.HandleFunc("GET /api/tokens", a.requireUser(a.tokens))
-	mux.HandleFunc("POST /api/tokens", a.requireUser(a.tokens))
-	mux.HandleFunc("DELETE /api/tokens/{id}", a.requireUser(a.tokens))
-	mux.HandleFunc("GET /api/users", a.requireUser(a.users))
-	mux.HandleFunc("PATCH /api/users/{id}", a.requireUser(a.users))
+	})
+	mux.HandleFunc("GET /api/tools", a.tools)
+	mux.HandleFunc("POST /api/tools", a.tools)
+	mux.HandleFunc("PUT /api/tools/{id}", a.tool)
+	mux.HandleFunc("DELETE /api/tools/{id}", a.tool)
+	mux.HandleFunc("PATCH /api/tools/{id}/visibility", a.visibility)
+	mux.HandleFunc("POST /api/tools/{id}/publish", a.publish)
+	mux.HandleFunc("POST /api/tools/{id}/call", a.call)
+	mux.HandleFunc("POST /api/output-preview", outputPreview)
+	mux.HandleFunc("GET /api/tools/{id}/export", a.export)
+	mux.HandleFunc("GET /api/approvals", a.approvals)
+	mux.HandleFunc("GET /api/approvals/{id}", a.approval)
+	mux.HandleFunc("POST /api/approvals/{id}/decision", a.decide)
+	mux.HandleFunc("GET /api/grafana/datasource-types", a.grafanaDatasourceTypes)
+	mux.HandleFunc("GET /api/grafana/connections", a.grafanaConnections)
+	mux.HandleFunc("POST /api/grafana/connections", a.grafanaConnections)
+	mux.HandleFunc("PUT /api/grafana/connections/{id}", a.grafanaConnection)
+	mux.HandleFunc("DELETE /api/grafana/connections/{id}", a.grafanaConnection)
+	mux.HandleFunc("POST /api/grafana/connections/{id}/test", a.testGrafanaConnection)
+	mux.HandleFunc("GET /api/grafana/connections/{id}/datasources", a.grafanaDatasources)
+	mux.HandleFunc("POST /api/grafana/log-processors/preview", a.previewLogProcessors)
+	mux.HandleFunc("GET /api/tokens", a.tokens)
+	mux.HandleFunc("POST /api/tokens", a.tokens)
+	mux.HandleFunc("DELETE /api/tokens/{id}", a.tokens)
+	mux.HandleFunc("GET /api/users", a.users)
+	mux.HandleFunc("PATCH /api/users/{id}", a.users)
 	mux.HandleFunc("/mcp", a.serveMCP)
 	mux.HandleFunc("/", a.static)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -79,7 +69,13 @@ func (a *App) Handler() http.Handler {
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
-		mux.ServeHTTP(w, r)
+		path := r.URL.Path
+		if path == "/mcp" || path == "/api/health" || path == "/favicon.ico" || path == "/error" || path == "/actuator" || strings.HasPrefix(path, "/actuator/") || strings.HasPrefix(path, "/assets/") {
+			mux.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		a.requireUser(mux.ServeHTTP)(w, r)
 	})
 }
 
@@ -499,10 +495,6 @@ func (a *App) users(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if input.Disabled {
-			if _, err = tx.Exec(r.Context(), "DELETE FROM sessions WHERE user_id=$1", id); err != nil {
-				fail(w, 500, "撤销会话失败")
-				return
-			}
 			if _, err = tx.Exec(r.Context(), "DELETE FROM access_tokens WHERE user_id=$1", id); err != nil {
 				fail(w, 500, "撤销令牌失败")
 				return

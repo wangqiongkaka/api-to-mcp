@@ -33,10 +33,6 @@ import { extractPointerSample, extractPointerSamples, responsePaths } from "./ou
 
 const user = ref<User | null>(null);
 const loading = ref(true);
-const registering = ref(false);
-const username = ref("");
-const password = ref("");
-const authBusy = ref(false);
 const error = ref("");
 const toast = ref("");
 let toastTimer: ReturnType<typeof setTimeout>;
@@ -70,19 +66,19 @@ const allowedOrigins = ref<string[]>([]);
 const search = ref("");
 const filter = ref("all");
 type ToolViewMode = "table" | "card";
-const toolViewStorageKey = "api-to-mcp:tool-view";
+const toolViewStorageKey = computed(() => `api-to-mcp:tool-view:${encodeURIComponent(user.value?.username ?? "")}`);
 function loadToolView(): ToolViewMode {
   try {
-    return window.localStorage.getItem(toolViewStorageKey) === "card" ? "card" : "table";
+    return window.localStorage.getItem(toolViewStorageKey.value) === "card" ? "card" : "table";
   } catch {
     return "table";
   }
 }
-const toolView = ref<ToolViewMode>(loadToolView());
+const toolView = ref<ToolViewMode>("table");
 function setToolView(mode: ToolViewMode) {
   toolView.value = mode;
   try {
-    window.localStorage.setItem(toolViewStorageKey, mode);
+    window.localStorage.setItem(toolViewStorageKey.value, mode);
   } catch {
     // 忽略浏览器隐私模式下的存储受限
   }
@@ -280,19 +276,34 @@ function notify(message: string) {
   }, 4500);
 }
 
+let redirectingToLogin = false;
+function redirectToLogin(loginUrl = "https://s.sysop.yy.com/login.html") {
+  if (redirectingToLogin) return;
+  redirectingToLogin = true;
+  const target = new URL(loginUrl);
+  target.searchParams.set("callback", window.location.href);
+  window.removeEventListener("beforeunload", beforeUnload);
+  window.location.assign(target.toString());
+}
+
 async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
   const response = await fetch(`/api${path}`, {
     credentials: "same-origin",
     ...options,
-    headers: { "Content-Type": "application/json", ...options.headers },
+    headers: { "Content-Type": "application/json", Accept: "application/json", ...options.headers },
   });
-  const data = await response.json();
+  const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    if (response.status === 401 && !path.startsWith("/auth/")) {
+    if (response.status === 401) {
       user.value = null;
       editor.value = null;
-      password.value = "";
       createdToken.value = "";
+      tools.value = [];
+      tokens.value = [];
+      users.value = [];
+      approvals.value = [];
+      grafanaConnections.value = [];
+      redirectToLogin(data.loginUrl);
     }
     throw new Error(data.error || `请求失败（${response.status}）`);
   }
@@ -368,6 +379,7 @@ async function loadApprovals() {
     openApproval.value = null;
 }
 async function afterLogin() {
+  toolView.value = loadToolView();
   if (window.location.hash === "#approvals") view.value = "approvals";
   await Promise.all([
     refreshTools(),
@@ -382,52 +394,12 @@ async function afterLogin() {
   ]);
 }
 
-async function authenticate() {
-  error.value = "";
-  authBusy.value = true;
-  try {
-    user.value = await api<User>(
-      registering.value ? "/auth/register" : "/auth/login",
-      {
-        method: "POST",
-        body: JSON.stringify({
-          username: username.value,
-          password: password.value,
-        }),
-      },
-    );
-    password.value = "";
-    view.value = "tools";
-    editor.value = null;
-    await afterLogin();
-  } catch (e) {
-    error.value = message(e);
-  } finally {
-    authBusy.value = false;
-  }
-}
-
 function canLeave() {
   if (saving.value) {
     notify("正在保存，请稍后再操作");
     return false;
   }
   return !dirty.value || window.confirm("有未保存的修改，确定离开吗？");
-}
-
-async function logout() {
-  if (!canLeave()) return;
-  resetGrafanaParameterSync();
-  try {
-    await api("/auth/logout", { method: "POST", body: "{}" });
-    user.value = null;
-    editor.value = null;
-    registering.value = false;
-    createdToken.value = "";
-    error.value = "";
-  } catch (e) {
-    error.value = message(e);
-  }
 }
 
 async function navigate(next: typeof view.value) {
@@ -1312,16 +1284,27 @@ function beforeUnload(e: BeforeUnloadEvent) {
   }
 }
 
-onMounted(async () => {
-  window.addEventListener("beforeunload", beforeUnload);
+async function checkAuth() {
+  loading.value = true;
+  error.value = "";
   try {
-    user.value = await api<User>("/me");
+    const identity = await api<User & { authenticated: boolean; loginUrl?: string }>("/user/me");
+    if (!identity.authenticated) {
+      redirectToLogin(identity.loginUrl);
+      return;
+    }
+    user.value = identity;
     await afterLogin();
   } catch (e) {
-    if (user.value) error.value = message(e);
+    error.value = message(e);
   } finally {
     loading.value = false;
   }
+}
+
+onMounted(() => {
+  window.addEventListener("beforeunload", beforeUnload);
+  void checkAuth();
 });
 onUnmounted(() => {
   window.removeEventListener("beforeunload", beforeUnload);
@@ -1332,90 +1315,15 @@ onUnmounted(() => {
 
 <template>
   <div v-if="loading" class="loading-screen" role="status">正在连接工作台…</div>
-  <div v-else-if="!user" class="auth-page">
-    <section class="auth-story">
-      <a class="brand" href="/"
-        ><span class="brand-mark" aria-hidden="true"
-          ><svg viewBox="0 0 32 32">
-            <path d="M5 8h8v16H5zM19 8h8v16h-8zM13 16h6" /></svg></span
-        ><span>接口工坊<small>API-to-MCP</small></span></a
-      >
-      <div class="auth-story-content">
-        <span class="outline-label">让现有接口，成为 AI 的工具</span>
-        <h1>从一个 API，<br />到一次工具调用。</h1>
-        <p>
-          定义请求和参数，在同一个工作台里完成测试、发布与连接。业务接口保持原样，调用方式更进一步。
-        </p>
-        <div
-          class="connection-visual"
-          aria-label="REST API 通过参数映射连接 MCP"
-        >
-          <span>REST API<small>你的业务接口</small></span>
-          <div class="connection-line"><i></i><b>参数映射</b><i></i></div>
-          <span>MCP<small>AI 工具调用</small></span>
-        </div>
-      </div>
-      <p class="auth-footnote">Vue 3 + TypeScript · Go · PostgreSQL</p>
+  <main v-else-if="!user" class="auth-page">
+    <section class="auth-form panel" aria-labelledby="auth-title">
+      <span class="section-kicker">接口工坊 · API-to-MCP</span>
+      <h1 id="auth-title">YY 统一登录</h1>
+      <p class="muted">{{ redirectingToLogin ? "正在前往 YY 统一登录…" : "登录认证未完成，请重试。" }}</p>
+      <div v-if="error && !redirectingToLogin" class="alert error" role="alert">{{ error }}</div>
+      <button v-if="!redirectingToLogin" class="button primary auth-submit" @click="checkAuth">重新验证</button>
     </section>
-    <section class="auth-form-section">
-      <form class="auth-form" @submit.prevent="authenticate">
-        <span class="section-kicker">开发者工作台</span>
-        <h2>{{ registering ? "创建你的账户" : "欢迎回来" }}</h2>
-        <p class="muted">
-          {{
-            registering
-              ? "注册后即可管理自己的接口和 MCP 工具。"
-              : "登录后继续配置和管理你的接口。"
-          }}
-        </p>
-        <div v-if="error" class="alert error" role="alert">{{ error }}</div>
-        <label
-          >用户名<input
-            v-model="username"
-            name="username"
-            required
-            minlength="3"
-            maxlength="32"
-            pattern="[A-Za-z][A-Za-z0-9_-]{2,31}"
-            autocomplete="username"
-            placeholder="例如 zhangsan"
-        /></label>
-        <label
-          >密码<input
-            v-model="password"
-            name="password"
-            required
-            type="password"
-            minlength="12"
-            maxlength="72"
-            :autocomplete="registering ? 'new-password' : 'current-password'"
-            placeholder="至少 12 位字符"
-        /></label>
-        <button class="button primary auth-submit" :disabled="authBusy">
-          {{
-            authBusy
-              ? "正在处理…"
-              : registering
-                ? "注册并进入工作台"
-                : "登录工作台"
-          }}
-        </button>
-        <p class="auth-switch">
-          {{ registering ? "已有账户？" : "还没有账户？"
-          }}<button
-            type="button"
-            class="text-button"
-            @click="
-              registering = !registering;
-              error = '';
-            "
-          >
-            {{ registering ? "去登录" : "创建账户" }}
-          </button>
-        </p>
-      </form>
-    </section>
-  </div>
+  </main>
   <div v-else class="workspace">
     <aside class="sidebar">
       <a class="brand" href="/" @click.prevent="navigate('tools')"
@@ -1476,17 +1384,9 @@ onUnmounted(() => {
       <div class="user-box">
         <div class="avatar">{{ user.username.slice(0, 1).toUpperCase() }}</div>
         <div>
-          <strong>{{ user.username }}</strong
+          <strong :title="user.username">{{ user.username }}</strong
           ><small>{{ user.role === "admin" ? "管理员" : "成员" }}</small>
         </div>
-        <button
-          class="icon-button"
-          title="退出登录"
-          aria-label="退出登录"
-          @click="logout"
-        >
-          ↪
-        </button>
       </div>
     </aside>
     <main class="main-content">
@@ -2601,7 +2501,7 @@ onUnmounted(() => {
                       <label v-if="editor.approval.approver === 'user'">审批人用户名<input
                         v-model.trim="editor.approval.approverName"
                         required
-                        maxlength="32"
+                        maxlength="512"
                         autocomplete="off"
                         placeholder="例如 zhangsan"
                       /></label>

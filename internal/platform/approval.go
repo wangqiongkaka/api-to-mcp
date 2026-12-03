@@ -49,7 +49,7 @@ func (r *ApprovalRule) validate() error {
 			return fmt.Errorf("仅指定用户审批时填写审批人")
 		}
 	case "user":
-		if !usernamePattern.MatchString(r.ApproverName) {
+		if !validSSOIdentity(r.ApproverName) {
 			return fmt.Errorf("请填写审批人的用户名")
 		}
 	default:
@@ -60,7 +60,7 @@ func (r *ApprovalRule) validate() error {
 
 func (r *ApprovalRule) normalize() {
 	if r != nil {
-		r.ApproverName = strings.ToLower(strings.TrimSpace(r.ApproverName))
+		r.ApproverName = strings.TrimSpace(r.ApproverName)
 	}
 }
 

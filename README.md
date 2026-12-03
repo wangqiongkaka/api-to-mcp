@@ -10,12 +10,33 @@
 
 ```bash
 go run ./cmd/server -init
+# 填写 .env 中 SSO_SECRET_SALT、ADMIN_USERNAME 和 PUBLIC_URL 后启动
 docker compose --profile full up -d --build --wait --wait-timeout 90
 ```
 
-打开 <http://127.0.0.1:8088> 注册成员账户。管理员用户名默认是 `admin`，随机初始密码见本地 `.env` 的 `ADMIN_PASSWORD`。初始化命令以 `0600` 权限创建文件，已有 `.env` 时跳过初始化。更新应用可直接重跑上面的 Compose 命令。
+工作台统一使用 YY 内部 SSO 登录，不再提供本地账号密码登录、注册或退出入口。初始化命令以 `0600` 权限创建配置，已有文件不会被覆盖。
 
-工作台和 PostgreSQL 分别绑定本机端口 `8088` 和 `55432`，数据库保存在 Docker 卷中。供同事访问时，通过 HTTPS 反向代理暴露工作台，保留请求 Host，并设置 `COOKIE_SECURE=true`。
+```dotenv
+SSO_SECRET_SALT=<向 YY SSO 管理方获取的真实签名盐值，不可自行生成>
+ADMIN_USERNAME=<初始管理员的准确 SSO 用户名，区分大小写>
+PUBLIC_URL=https://<工作台实际访问域名>
+```
+
+这三项均为必填，缺少或无效时启动失败。`PUBLIC_URL` 须为不含路径、查询和片段的 HTTP/HTTPS 源地址，用于登录回调及审批链接。盐值仅保存在服务端配置中，不能提交到 Git、发送给浏览器或写入日志。旧配置的 `ADMIN_PASSWORD` 和 `COOKIE_SECURE` 不再使用。
+
+工作台和 PostgreSQL 分别绑定本机端口 `8088` 和 `55432`，数据库保存在 Docker 卷中。供同事访问时，通过 HTTPS 反向代理暴露工作台并保留请求 Host；工作台域名必须能接收到 YY SSO 下发的 Cookie（需与 SSO 管理方确认域及回调配置）。直接访问 `127.0.0.1` 无法接收 YY 父域的 Cookie，真实 SSO 联调须使用获准的工作台域名。
+
+## SSO 认证与账号关联
+
+- 校验 `sysop_privilege_user_name`、`sysop_privilege_user_id`、`sysop_privilege_idcode` 三个 Cookie；值按 URL 编码解码，签名为 `SHA1(username + "|" + userId + SSO_SECRET_SALT)` 的大写十六进制。任一缺失或无效均拒绝认证。
+- 未登录页面返回 302，跳转 `https://s.sysop.yy.com/login.html?callback=...`；API、JSON 和 AJAX 请求返回 401 JSON（含 `authenticated: false`、`error: "unauthorized"`、`loginUrl`）。前端初始检测及后续 401 均跳转 SSO，前端回调保留当前页面 URL。
+- `GET /api/user/me` 返回 `authenticated`、`username`、SSO `userId`，以及工作台本地 `id`、`role`、`disabled`。保留 `/api/me` 供已有调用方使用；`id` 仍是数据关联使用的本地数据库 ID。
+- 首次认证按 SSO 用户名精确关联已有同名账号，保留原 ID、角色、禁用状态及工具/令牌/审批数据；没有同名账号时自动创建普通成员。关联后锁定 SSO 用户 ID；用户名或 ID 不一致返回 403，需管理员核实后处理，不自动转移数据。
+- `ADMIN_USERNAME` 仅在没有同名用户时创建初始管理员，不覆盖已有角色。旧密码哈希与历史会话表保留，但不再用于认证；旧密码登录、注册及退出接口已移除。禁用用户返回 403，禁用时撤销 MCP 令牌；启用后可重新通过 SSO 访问，但旧令牌不恢复。
+- 静态资源 `/assets/**`、`/favicon.ico`、`/actuator/**`、`/error` 和现有 `/api/health` 不要求登录；不新增健康检查实现。`/mcp` 继续使用个人 Bearer Token，不依赖 SSO Cookie。
+- 浏览器只保存接口清单视图偏好，以用户名区分存储键；业务数据由后端按原有权限隔离。
+
+## 从接口配置到调试
 
 ## 从接口配置到调试
 
@@ -162,7 +183,7 @@ go run ./cmd/server
 
 可通过 `-config <路径>` 指定 `KEY=VALUE` 格式的配置文件启动（如 `go run ./cmd/server -config /etc/api-to-mcp/app.env`），`-init -config <路径>` 可将初始配置生成到指定路径；进程中已设置的环境变量优先于配置文件，显式指定的配置文件不存在时会报错退出。
 
-保持后端运行，在另一终端执行 `npm --prefix web run dev`，打开 <http://127.0.0.1:5178>。Vite 会将 `/api` 和 `/mcp` 代理到 Go 服务。
+本地界面开发可保持后端运行，在另一终端执行 `npm --prefix web run dev`，打开 <http://127.0.0.1:5178>。Vite 会将 `/api` 和 `/mcp` 代理到 Go 服务。真实 SSO 登录仍须使用能接收 YY Cookie 的开发域名及对应反向代理；本机无 SSO 环境时使用下面的独立浏览器测试。
 
 ## 验证
 
@@ -189,7 +210,7 @@ npm run build
 npx playwright test
 ```
 
-浏览器测试始终无界面运行，自动启动独立测试后端 `8089` 和模拟上游 `8099`，使用 `_test` 数据库，不使用工作台的正式数据库。测试会写入账户和接口数据，请使用专用测试库。
+浏览器测试始终无界面运行，自动启动独立测试后端 `8089` 和模拟上游 `8099`，使用 `_test` 数据库，不使用工作台的正式数据库。测试会写入账户和接口数据，请使用专用测试库。SSO 夹具只使用测试盐值；跳转通过检查 302 响应或模拟登录页验证，不需要真实 SSO 配置。
 
 ## 结构与复用
 
