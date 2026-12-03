@@ -265,13 +265,13 @@ func (a *App) visibility(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "请选择是否设为公共接口")
 		return
 	}
-	tag, err := a.db.Exec(r.Context(), "UPDATE tools SET is_public=$1,updated_at=now() WHERE id=$2 AND owner_id=$3", *input.Public, id, u.ID)
+	tag, err := a.db.Exec(r.Context(), "UPDATE tools SET is_public=$1,updated_at=now() WHERE id=$2", *input.Public, id)
 	if err != nil {
 		fail(w, 500, "接口共享状态更新失败")
 		return
 	}
 	if tag.RowsAffected() == 0 {
-		fail(w, 404, "只能设置自己维护的接口")
+		fail(w, 404, "接口不存在")
 		return
 	}
 	writeJSON(w, 200, map[string]bool{"public": *input.Public})
@@ -401,7 +401,8 @@ func (a *App) export(w http.ResponseWriter, r *http.Request) {
 func (a *App) tokens(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	if r.Method == "GET" {
-		rows, err := a.db.Query(r.Context(), "SELECT id,name,prefix,created_at FROM access_tokens WHERE user_id=$1 ORDER BY id DESC", u.ID)
+		rows, err := a.db.Query(r.Context(), `SELECT t.id,t.name,t.prefix,t.created_at,u.username FROM access_tokens t JOIN users u ON u.id=t.user_id
+ WHERE t.user_id=$1 OR $2 ORDER BY t.id DESC`, u.ID, u.Role == "admin")
 		if err != nil {
 			fail(w, 500, "读取令牌失败")
 			return
@@ -412,11 +413,12 @@ func (a *App) tokens(w http.ResponseWriter, r *http.Request) {
 			Name      string    `json:"name"`
 			Prefix    string    `json:"prefix"`
 			CreatedAt time.Time `json:"createdAt"`
+			Owner     string    `json:"owner"`
 		}
 		items := []token{}
 		for rows.Next() {
 			var item token
-			if err = rows.Scan(&item.ID, &item.Name, &item.Prefix, &item.CreatedAt); err != nil {
+			if err = rows.Scan(&item.ID, &item.Name, &item.Prefix, &item.CreatedAt, &item.Owner); err != nil {
 				fail(w, 500, "读取令牌失败")
 				return
 			}
@@ -435,7 +437,7 @@ func (a *App) tokens(w http.ResponseWriter, r *http.Request) {
 			fail(w, 400, err.Error())
 			return
 		}
-		result, err := a.db.Exec(r.Context(), "DELETE FROM access_tokens WHERE id=$1 AND user_id=$2", id, u.ID)
+		result, err := a.db.Exec(r.Context(), "DELETE FROM access_tokens WHERE id=$1 AND (user_id=$2 OR $3)", id, u.ID, u.Role == "admin")
 		if err != nil {
 			fail(w, 500, "撤销令牌失败")
 			return

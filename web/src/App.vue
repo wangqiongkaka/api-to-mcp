@@ -1255,7 +1255,7 @@ async function createToken() {
 async function revokeToken(t: AccessToken) {
   if (
     !window.confirm(
-      `撤销 ${t.name} 后，使用它的客户端将无法继续调用。确定撤销吗？`,
+      `撤销 ${t.owner === user.value?.username ? "" : t.owner + " 的令牌 "}${t.name} 后，使用它的客户端将无法继续调用。确定撤销吗？`,
     )
   )
     return;
@@ -1635,7 +1635,7 @@ onUnmounted(() => {
                   <template v-else>
                     <button class="text-button" @click="openEditor(t, t.id)">配置</button>
                     <button
-                      v-if="user.role === 'admin' && t.ownerId === user.id"
+                      v-if="user.role === 'admin'"
                       class="text-button"
                       :disabled="sharing"
                       @click="toggleSharing(t)"
@@ -1702,7 +1702,7 @@ onUnmounted(() => {
                 <template v-else>
                   <button type="button" class="text-button" @click="openEditor(t, t.id)">配置</button>
                   <button
-                    v-if="user.role === 'admin' && t.ownerId === user.id"
+                    v-if="user.role === 'admin'"
                     type="button"
                     class="text-button"
                     :disabled="sharing"
@@ -2875,6 +2875,7 @@ onUnmounted(() => {
                 <tr>
                   <th>名称</th>
                   <th>令牌前缀</th>
+                  <th v-if="user.role === 'admin'">所属用户</th>
                   <th>创建时间</th>
                   <th>操作</th>
                 </tr>
@@ -2884,6 +2885,9 @@ onUnmounted(() => {
                   <td>{{ t.name }}</td>
                   <td>
                     <code>{{ t.prefix }}••••••••</code>
+                  </td>
+                  <td v-if="user.role === 'admin'">
+                    <span class="owner-name">{{ t.owner }}</span>
                   </td>
                   <td>{{ date(t.createdAt) }}</td>
                   <td>
@@ -2896,7 +2900,7 @@ onUnmounted(() => {
                   </td>
                 </tr>
                 <tr v-if="!tokens.length">
-                  <td colspan="4" class="no-results">
+                  <td :colspan="user.role === 'admin' ? 5 : 4" class="no-results">
                     尚未创建令牌。创建后即可连接你的 MCP 工具。
                   </td>
                 </tr>

@@ -167,6 +167,7 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 	if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM users WHERE username=$1)", cfg.AdminUsername).Scan(&exists); err != nil {
 		return nil, err
 	}
+	// 已存在的同名账户提升为管理员；管理员无法在界面重新启用，故同时解除停用。
 	if !exists {
 		hash, err := bcrypt.GenerateFromPassword([]byte(cfg.AdminPassword), 12)
 		if err != nil {
@@ -175,6 +176,8 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 		if _, err = tx.Exec(ctx, "INSERT INTO users(username,password_hash,role) VALUES($1,$2,'admin')", cfg.AdminUsername, string(hash)); err != nil {
 			return nil, err
 		}
+	} else if _, err = tx.Exec(ctx, "UPDATE users SET role='admin',disabled=false WHERE username=$1", cfg.AdminUsername); err != nil {
+		return nil, err
 	}
 	if _, err = tx.Exec(ctx, "DELETE FROM sessions WHERE expires_at < now()"); err != nil {
 		return nil, err
