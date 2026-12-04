@@ -254,9 +254,71 @@ func TestSSOCookieForwarding(t *testing.T) {
 }
 
 func TestSSOCookieRequiresLoginCookie(t *testing.T) {
-	a := &App{allowed: map[string]bool{"https://api.yy.com": true}, ssoSecretSalt: "test-salt"}
+	a := &App{allowed: map[string]bool{"https://api.yy.com": true}, ssoSecretSalt: "test-salt", publicURL: "https://workbench.yy.com"}
 	d := Definition{Name: "test", Description: "测试", TimeoutSeconds: 1, URL: "https://api.yy.com/x", Method: "GET", SSOCookie: true}
-	if _, _, _, err := a.prepare(context.Background(), d, User{Username: "alice", UserID: "1001"}, nil); err == nil {
-		t.Fatal("只有账号身份、没有真实登录 Cookie 时仍生成了替代凭据")
+	_, _, _, err := a.prepare(context.Background(), d, User{Username: "alice", UserID: "1001"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "https://workbench.yy.com/auth/refresh") {
+		t.Fatalf("缺少真实登录 Cookie 时未返回刷新登录链接：%v", err)
+	}
+	_, _, _, err = a.prepare(context.Background(), d, User{Username: "legacy"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "legacy") || !strings.Contains(err.Error(), "https://workbench.yy.com/auth/refresh") {
+		t.Fatalf("未绑定 SSO 的账号报错未标明用户名或刷新链接：%v", err)
+	}
+}
+
+func TestAuthRefreshAndLoginRedirectDetection(t *testing.T) {
+	a := &App{ssoSecretSalt: "test-salt", publicURL: "https://workbench.yy.com"}
+	handler := a.Handler()
+
+	// /auth/refresh 无论是否已有旧 Cookie，都强制 302 跳转 YY SSO 登录页并回调到 /auth/refreshed。
+	for _, withCookies := range []bool{false, true} {
+		r := httptest.NewRequest("GET", "https://evil.example/auth/refresh", nil)
+		if withCookies {
+			for _, c := range ssoCookies("alice", "1001", "test-salt") {
+				r.AddCookie(c)
+			}
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != http.StatusFound {
+			t.Fatalf("withCookies=%v 时 /auth/refresh 状态=%d，期望 302", withCookies, w.Code)
+		}
+		target, err := url.Parse(w.Header().Get("Location"))
+		if err != nil || target.Host != "s.sysop.yy.com" || target.Query().Get("callback") != "https://workbench.yy.com/auth/refreshed" {
+			t.Fatalf("/auth/refresh 跳转地址异常：%q", w.Header().Get("Location"))
+		}
+	}
+
+	// /auth/refreshed 未登录时跳转 SSO，回调保留 /auth/refreshed。
+	r := httptest.NewRequest("GET", "https://workbench.yy.com/auth/refreshed", nil)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, r)
+	if w.Code != http.StatusFound || !strings.Contains(w.Header().Get("Location"), url.QueryEscape("https://workbench.yy.com/auth/refreshed")) {
+		t.Fatalf("/auth/refreshed 未登录跳转异常：%d %q", w.Code, w.Header().Get("Location"))
+	}
+
+	// 登录重定向识别与工具描述刷新链接。
+	for _, tc := range []struct {
+		status   int
+		location string
+		want     bool
+	}{
+		{302, "https://s.sysop.yy.com/login.html?callback=https%3A%2F%2Fapi.yy.com", true},
+		{307, "/auth/login?next=/api", true},
+		{302, "https://api.yy.com/v2/items", false},
+		{200, "https://s.sysop.yy.com/login.html", false},
+	} {
+		if got := looksLikeLoginRedirect(tc.status, tc.location); got != tc.want {
+			t.Fatalf("looksLikeLoginRedirect(%d, %q)=%v，期望 %v", tc.status, tc.location, got, tc.want)
+		}
+	}
+
+	ssoTool := Definition{Name: "t", Description: "查数据", SSOCookie: true}
+	if desc := ssoTool.mcpDescriptionWithAuth(a.refreshLoginURL()); !strings.Contains(desc, "https://workbench.yy.com/auth/refresh") {
+		t.Fatalf("开启 SSO Cookie 的工具描述缺少刷新登录链接：%s", desc)
+	}
+	plainTool := Definition{Name: "t", Description: "查数据", SSOCookie: false}
+	if desc := plainTool.mcpDescriptionWithAuth(a.refreshLoginURL()); strings.Contains(desc, "/auth/refresh") {
+		t.Fatalf("未开启 SSO Cookie 的工具描述不应包含刷新登录链接：%s", desc)
 	}
 }

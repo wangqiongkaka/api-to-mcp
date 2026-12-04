@@ -65,3 +65,24 @@ test("附带 SSO Cookie 的域名限制、保存和登录失效提示", async ({
   await expect(page.locator(".approval-detail")).toContainText("HTTP 401");
   await page.locator(".approval-detail").screenshot({ path: resolve(import.meta.dirname, "../../docs/screenshots/sso-cookie-approval-expired.png") });
 });
+
+test("SSO 工具描述含刷新登录链接，且 /auth/refresh 与 /auth/refreshed 链路正常", async ({ page }) => {
+  const username = `refresh_user_${Date.now()}`;
+  await loginSSO(page, username);
+  await page.getByRole("button", { name: "使用 Pod 查询示例" }).click();
+  await page.getByLabel("接口地址", { exact: true }).fill("https://api.yy.com/pods");
+  await page.getByLabel("附带调用者 SSO 登录 Cookie").check();
+  await expect(page.locator("pre").filter({ hasText: "http://127.0.0.1:8089/auth/refresh" })).toBeVisible();
+
+  const refreshResp = await page.request.get("/auth/refresh", { maxRedirects: 0 });
+  expect(refreshResp.status()).toBe(302);
+  const location = new URL(refreshResp.headers().location);
+  expect(location.origin).toBe("https://s.sysop.yy.com");
+  expect(location.searchParams.get("callback")).toBe("http://127.0.0.1:8089/auth/refreshed");
+
+  await page.goto("/auth/refreshed");
+  await expect(page.getByRole("heading", { name: "SSO 登录凭据已更新" })).toBeVisible();
+  await expect(page.getByText(username)).toBeVisible();
+  await page.getByRole("link", { name: "返回工作台" }).click();
+  await expect(page.getByRole("heading", { name: "接口库" })).toBeVisible();
+});

@@ -7,7 +7,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"html/template"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -19,7 +22,40 @@ import (
 
 type userKey struct{}
 
-const ssoLoginURL = "https://s.sysop.yy.com/login.html"
+const (
+	ssoLoginURL       = "https://s.sysop.yy.com/login.html"
+	authRefreshPath   = "/auth/refresh"
+	authRefreshedPath = "/auth/refreshed"
+)
+
+var authRefreshedPage = template.Must(template.New("auth-refreshed").Parse(`<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录凭据已更新 · 接口工坊</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; background: #f4f6fa; color: #202d45; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  .card { width: 100%; max-width: 460px; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 28px; box-shadow: 0 2px 8px rgba(32, 45, 69, 0.04); }
+  .badge { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 5px; font-size: 12px; font-weight: 600; background: #eaf6f1; color: #137467; }
+  h1 { margin: 14px 0 10px; font-size: 22px; line-height: 1.35; }
+  p { margin: 0 0 18px; font-size: 14px; line-height: 1.65; color: #62718a; }
+  strong { color: #202d45; }
+  .actions { display: flex; align-items: center; gap: 12px; }
+  .btn { display: inline-block; padding: 9px 16px; border-radius: 8px; background: #245bd7; color: #ffffff; text-decoration: none; font-size: 14px; font-weight: 500; }
+  .btn:hover { background: #1d4bb3; }
+</style>
+</head>
+<body>
+  <main class="card">
+    <span class="badge">凭据已更新</span>
+    <h1>SSO 登录凭据已更新</h1>
+    <p>已为账号 <strong>{{.Username}}</strong> 同步最新登录 Cookie。现在可以关闭此页面，回到 AI 对话继续调用 MCP 工具。</p>
+    <div class="actions"><a class="btn" href="/">返回工作台</a></div>
+  </main>
+</body>
+</html>
+`))
 
 var ssoCookieNames = []string{"sysop_privilege_user_name", "sysop_privilege_user_id", "sysop_privilege_idcode"}
 
@@ -61,6 +97,28 @@ func (a *App) loginURL(r *http.Request) string {
 		callback = a.publicURL + r.URL.RequestURI()
 	}
 	return ssoLoginURL + "?" + url.Values{"callback": {callback}}.Encode()
+}
+
+func (a *App) refreshLoginURL() string {
+	if a.publicURL == "" {
+		return authRefreshPath
+	}
+	return a.publicURL + authRefreshPath
+}
+
+// authRefresh 强制引导用户走 YY SSO 登录并回调到 /auth/refreshed，以便刷新服务端加密保存的完整 Cookie。
+func (a *App) authRefresh(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	callback := a.publicURL + authRefreshedPath
+	http.Redirect(w, r, ssoLoginURL+"?"+url.Values{"callback": {callback}}.Encode(), http.StatusFound)
+}
+
+// authRefreshed 在 requireUser 完成 Cookie 落库后展示结果落地页，提示用户返回 AI 对话继续调用。
+func (a *App) authRefreshed(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = authRefreshedPage.Execute(w, struct{ Username string }{Username: u.Username})
 }
 
 func (a *App) unauthorized(w http.ResponseWriter, r *http.Request) {
@@ -158,15 +216,18 @@ func (a *App) requireUser(next http.HandlerFunc) http.HandlerFunc {
 
 // callerSSOCookies 为网页请求使用本次凭据；MCP 和审批按调用者读取最新的加密凭据。
 func (a *App) callerSSOCookies(ctx context.Context, caller User) (string, error) {
-	missing := errors.New("缺少有效的 SSO 登录凭据，请重新登录并访问工作台更新 Cookie")
+	refreshURL := a.refreshLoginURL()
+	missing := fmt.Errorf("缺少有效的 SSO 登录凭据，请打开以下链接重新登录以更新 Cookie：%s ；登录完成后请回到对话告知继续重试。", refreshURL)
 	header := caller.ssoCookies
 	if header == "" {
 		if caller.ID <= 0 || caller.UserID == "" {
-			return "", missing
+			log.Printf("SSO Cookie 不可用：user_id=%d username=%q reason=unbound_sso", caller.ID, caller.Username)
+			return "", fmt.Errorf("当前 MCP 令牌所属账号（%s）尚未完成 SSO 登录绑定，请先打开以下链接重新登录以更新 Cookie（若误用了其他账号的令牌，请更换为本人令牌）：%s", caller.Username, refreshURL)
 		}
 		var sealed []byte
 		err := a.db.QueryRow(ctx, "SELECT sso_cookies FROM users WHERE id=$1 AND username=$2 AND sso_user_id=$3 AND NOT disabled", caller.ID, caller.Username, caller.UserID).Scan(&sealed)
 		if isNotFound(err) || (err == nil && len(sealed) == 0) {
+			log.Printf("SSO Cookie 不可用：user_id=%d username=%q reason=empty_cookie", caller.ID, caller.Username)
 			return "", missing
 		}
 		if err != nil {
@@ -174,6 +235,7 @@ func (a *App) callerSSOCookies(ctx context.Context, caller User) (string, error)
 		}
 		plain, err := a.unseal(sealed)
 		if err != nil {
+			log.Printf("SSO Cookie 不可用：user_id=%d username=%q reason=unseal_failed", caller.ID, caller.Username)
 			return "", missing
 		}
 		header = string(plain)
@@ -181,6 +243,7 @@ func (a *App) callerSSOCookies(ctx context.Context, caller User) (string, error)
 	r := &http.Request{Header: http.Header{"Cookie": []string{header}}}
 	username, userID, valid := a.ssoIdentity(r)
 	if !valid || username != caller.Username || userID != caller.UserID {
+		log.Printf("SSO Cookie 不可用：user_id=%d username=%q reason=identity_mismatch", caller.ID, caller.Username)
 		return "", missing
 	}
 	return header, nil

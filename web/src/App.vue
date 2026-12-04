@@ -63,6 +63,7 @@ const approvalStatus: Record<Approval["status"], [string, string]> = {
   failed: ["未执行", "failure"],
 };
 const allowedOrigins = ref<string[]>([]);
+const publicUrl = ref(window.location.origin);
 const search = ref("");
 const filter = ref("all");
 type ToolViewMode = "table" | "card";
@@ -243,7 +244,7 @@ const schema = computed(() => {
     ...(filters.length ? { description: `请填写 ${filters.join(" 或 ")}` } : {}),
   };
 });
-// 与后端 Definition.mcpDescription 保持一致：这是 tools/list 里 LLM 实际看到的工具描述。
+// 与后端 Definition.mcpDescriptionWithAuth 保持一致：这是 tools/list 里 LLM 实际看到的工具描述。
 const mcpDescription = computed(() => {
   const d = editor.value;
   if (!d) return "";
@@ -255,6 +256,9 @@ const mcpDescription = computed(() => {
         .map((q) => `${q.refId.trim()}：${q.description!.trim()}`)
     : [];
   if (notes.length) text += `\n\n每次调用会执行全部查询，结果按查询标识分组：${notes.join("；")}`;
+  if (d.ssoCookie && d.kind !== "grafana") {
+    text += `\n\n登录态说明：本工具调用上游时会附带调用者的 YY SSO Cookie。若返回结果（如 401、302 跳转登录页、403 或业务响应体提示未登录/Cookie 失效）表明登录已过期，请直接向用户提供刷新登录链接：${publicUrl.value}/auth/refresh ；待用户完成登录并回复后，使用相同参数重试（写操作请先向用户确认是否重试）。`;
+  }
   return text;
 });
 // 与 tools/list 中的工具定义一致；别人共享的公共工具在 MCP 中以「名称.public.ID」出现（后端 ToolRecord.mcpName）。
@@ -391,8 +395,9 @@ async function afterLogin() {
     refreshTools(),
     refreshGrafanaConnections(),
     loadApprovals(),
-    api<{ allowedOrigins: string[] }>("/settings").then((s) => {
+    api<{ allowedOrigins: string[]; publicUrl?: string }>("/settings").then((s) => {
       allowedOrigins.value = s.allowedOrigins;
+      if (s.publicUrl) publicUrl.value = s.publicUrl;
     }),
     api<typeof grafanaDatasourceSpecs.value>("/grafana/datasource-types").then((s) => {
       grafanaDatasourceSpecs.value = s;

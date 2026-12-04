@@ -126,6 +126,15 @@ func (d Definition) mcpDescription() string {
 	return description
 }
 
+// mcpDescriptionWithAuth 为开启 SSO Cookie 的 HTTP 工具补充登录刷新指引，便于大模型根据上游响应推理引导用户更新 Cookie。
+func (d Definition) mcpDescriptionWithAuth(refreshURL string) string {
+	description := d.mcpDescription()
+	if d.SSOCookie && !d.isGrafana() && refreshURL != "" {
+		description += fmt.Sprintf("\n\n登录态说明：本工具调用上游时会附带调用者的 YY SSO Cookie。若返回结果（如 401、302 跳转登录页、403 或业务响应体提示未登录/Cookie 失效）表明登录已过期，请直接向用户提供刷新登录链接：%s ；待用户完成登录并回复后，使用相同参数重试（写操作请先向用户确认是否重试）。", refreshURL)
+	}
+	return description
+}
+
 func (d Definition) effectiveMethod() string {
 	if d.isGrafana() {
 		return "GRAFANA"

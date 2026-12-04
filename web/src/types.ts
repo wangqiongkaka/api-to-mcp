@@ -171,6 +171,7 @@ export interface AccessToken {
 
 export interface CallResult {
   statusCode: number;
+  location?: string;
   body: string;
   rawBody?: string;
   contentType: string;

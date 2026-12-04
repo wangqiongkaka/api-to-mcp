@@ -28,7 +28,7 @@ func (a *App) Handler() http.Handler {
 			origins = append(origins, origin)
 		}
 		sort.Strings(origins)
-		writeJSON(w, 200, map[string]any{"allowedOrigins": origins})
+		writeJSON(w, 200, map[string]any{"allowedOrigins": origins, "publicUrl": a.publicURL})
 	})
 	mux.HandleFunc("GET /api/tools", a.tools)
 	mux.HandleFunc("POST /api/tools", a.tools)
@@ -56,6 +56,8 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("GET /api/users", a.users)
 	mux.HandleFunc("PATCH /api/users/{id}", a.users)
 	mux.HandleFunc("DELETE /api/users/{id}", a.users)
+	mux.HandleFunc("GET /auth/refresh", a.authRefresh)
+	mux.HandleFunc("GET /auth/refreshed", a.authRefreshed)
 	mux.HandleFunc("/mcp", a.serveMCP)
 	mux.HandleFunc("/", a.static)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -72,7 +74,7 @@ func (a *App) Handler() http.Handler {
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
 		path := r.URL.Path
-		if path == "/mcp" || path == "/api/health" || path == "/favicon.ico" || path == "/error" || path == "/actuator" || strings.HasPrefix(path, "/actuator/") || strings.HasPrefix(path, "/assets/") {
+		if path == "/mcp" || path == "/api/health" || path == authRefreshPath || path == "/favicon.ico" || path == "/error" || path == "/actuator" || strings.HasPrefix(path, "/actuator/") || strings.HasPrefix(path, "/assets/") {
 			mux.ServeHTTP(w, r)
 			return
 		}

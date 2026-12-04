@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -16,6 +17,7 @@ const maxResponseBytes = 2 << 20
 
 type CallResult struct {
 	StatusCode   int    `json:"statusCode"`
+	Location     string `json:"location,omitempty"`
 	Body         string `json:"body"`
 	RawBody      string `json:"rawBody,omitempty"`
 	ContentType  string `json:"contentType"`
@@ -23,6 +25,21 @@ type CallResult struct {
 	OutputMapped bool   `json:"outputMapped,omitempty"`
 	// Hint 汇总登录凭据或 Grafana 截断提示；输出字段映射后 MCP 另附文本。
 	Hint string `json:"hint,omitempty"`
+}
+
+func looksLikeLoginRedirect(status int, location string) bool {
+	if status < 300 || status >= 400 || location == "" {
+		return false
+	}
+	u, err := url.Parse(location)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(u.Hostname(), "s.sysop.yy.com") {
+		return true
+	}
+	path := strings.ToLower(u.Path)
+	return strings.Contains(path, "login") || strings.Contains(path, "signin") || strings.Contains(path, "sso")
 }
 
 // prepare 构造上游请求并确认目标源地址已获准访问；开启 SSOCookie 时附带 caller 的 YY SSO Cookie。
@@ -109,8 +126,15 @@ func (a *App) executeWithRaw(ctx context.Context, d Definition, caller User, arg
 		return result, fmt.Errorf("上游响应超过 2 MiB 限制")
 	}
 	result = CallResult{StatusCode: response.StatusCode, ContentType: response.Header.Get("Content-Type"), DurationMS: time.Since(start).Milliseconds()}
-	if d.SSOCookie && response.StatusCode == http.StatusUnauthorized {
-		result.Hint = "上游返回 401，SSO 登录状态可能已失效，请重新登录并访问工作台更新 Cookie；平台未自动重试，写操作请先核实上游执行状态。"
+	if response.StatusCode >= 300 && response.StatusCode < 400 {
+		result.Location = response.Header.Get("Location")
+	}
+	if d.SSOCookie && !d.isGrafana() {
+		if response.StatusCode == http.StatusUnauthorized {
+			result.Hint = fmt.Sprintf("上游返回 401，SSO 登录状态可能已失效，请引导用户打开以下链接重新登录以更新 Cookie：%s ；待用户完成登录并回复后再重试（平台未自动重试，写操作请先向用户确认上游状态）。", a.refreshLoginURL())
+		} else if looksLikeLoginRedirect(response.StatusCode, result.Location) {
+			result.Hint = fmt.Sprintf("上游返回 %d 并重定向到登录页，SSO 登录状态可能已失效，请引导用户打开以下链接重新登录以更新 Cookie：%s ；待用户完成登录并回复后再重试（平台未自动重试，写操作请先向用户确认上游状态）。", response.StatusCode, a.refreshLoginURL())
+		}
 	}
 	maxResultKiB := 0
 	if d.isGrafana() && d.Grafana != nil {
@@ -186,8 +210,9 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	server := mcp.NewServer(&mcp.Implementation{Name: "api-to-mcp", Version: "0.1.0"}, nil)
+	refreshURL := a.refreshLoginURL()
 	for _, record := range tools {
-		id, name, description := record.ID, record.mcpName(user.ID), record.mcpDescription()
+		id, name, description := record.ID, record.mcpName(user.ID), record.mcpDescriptionWithAuth(refreshURL)
 		server.AddTool(&mcp.Tool{Name: name, Description: description, InputSchema: record.InputSchema()}, func(ctx context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			tool, err := a.getTool(ctx, id, user, true)
 			if err != nil || !tool.Published || tool.mcpName(user.ID) != name {
@@ -213,7 +238,11 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 				}
 				return &mcp.CallToolResult{Content: content, StructuredContent: json.RawMessage(result.Body)}, nil
 			}
-			text := fmt.Sprintf("HTTP %d\n%s", result.StatusCode, result.Body)
+			header := fmt.Sprintf("HTTP %d", result.StatusCode)
+			if result.Location != "" {
+				header += "\nLocation: " + result.Location
+			}
+			text := fmt.Sprintf("%s\n%s", header, result.Body)
 			if result.Hint != "" {
 				text += "\n" + result.Hint
 			}

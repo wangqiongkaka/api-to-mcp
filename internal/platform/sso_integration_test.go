@@ -20,8 +20,13 @@ func testSSOCookieCalls(t *testing.T, ctx context.Context, a *App, cfg Config, s
 	t.Helper()
 	var calls atomic.Int32
 	var unauthorized atomic.Bool
+	var redirectToLogin atomic.Bool
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
+		if redirectToLogin.Load() {
+			http.Redirect(w, r, "https://s.sysop.yy.com/login.html?callback=http%3A%2F%2Fsso-upstream.yy.com%2Fcookies", http.StatusFound)
+			return
+		}
 		if unauthorized.Load() {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "未登录"})
 			return
@@ -162,6 +167,21 @@ func testSSOCookieCalls(t *testing.T, ctx context.Context, a *App, cfg Config, s
 		return response
 	}
 	assertResponse(mcpResponse(callMCP(false)), "%61lice")
+	// tools/list 描述应附带刷新登录链接，供大模型按响应推理引导用户更新 Cookie。
+	refreshURL := a.refreshLoginURL()
+	listed, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundSSODesc := false
+	for _, tool := range listed.Tools {
+		if tool.Name == d.Name && strings.Contains(tool.Description, refreshURL) {
+			foundSSODesc = true
+		}
+	}
+	if !foundSSODesc {
+		t.Fatalf("tools/list 中 SSO 工具描述未包含刷新登录链接：%s", refreshURL)
+	}
 	refresh("%61%6cice")
 	assertResponse(mcpResponse(callMCP(false)), "%61%6cice")
 	for _, damaged := range [][]byte{nil, []byte("corrupted-ciphertext")} {
@@ -170,8 +190,9 @@ func testSSOCookieCalls(t *testing.T, ctx context.Context, a *App, cfg Config, s
 		}
 		before := calls.Load()
 		result := callMCP(true)
-		if !strings.Contains(result.Content[0].(*mcp.TextContent).Text, "重新登录") || calls.Load() != before {
-			t.Fatal("缺失或损坏凭据时仍访问了上游，或没有提示重新登录")
+		errText := result.Content[0].(*mcp.TextContent).Text
+		if !strings.Contains(errText, "重新登录") || !strings.Contains(errText, refreshURL) || calls.Load() != before {
+			t.Fatalf("缺失或损坏凭据时未提示刷新登录链接或仍访问了上游：%s", errText)
 		}
 		refresh("%61%6cice")
 	}
@@ -192,10 +213,40 @@ func testSSOCookieCalls(t *testing.T, ctx context.Context, a *App, cfg Config, s
 	before = calls.Load()
 	result := callMCP(true)
 	rejected := mcpResponse(result)
-	if rejected.StatusCode != 401 || !strings.Contains(rejected.Body, "未登录") || !strings.Contains(rejected.Hint, "重新登录") || !strings.Contains(result.Content[0].(*mcp.TextContent).Text, rejected.Hint) || calls.Load() != before+1 {
-		t.Fatal("上游 401 未保留响应、未提示登录，或发生了自动重试")
+	if rejected.StatusCode != 401 || !strings.Contains(rejected.Body, "未登录") || !strings.Contains(rejected.Hint, "重新登录") || !strings.Contains(rejected.Hint, refreshURL) || !strings.Contains(result.Content[0].(*mcp.TextContent).Text, rejected.Hint) || calls.Load() != before+1 {
+		t.Fatal("上游 401 未保留响应、未提示刷新登录链接，或发生了自动重试")
 	}
 	unauthorized.Store(false)
+	// 上游返回 302 跳转到登录页时，保留 Location 并在 Hint 中提供刷新登录链接；用户访问 /auth/refreshed 后更新 Cookie 并恢复调用。
+	redirectToLogin.Store(true)
+	before = calls.Load()
+	redirectResult := callMCP(true)
+	redirected := mcpResponse(redirectResult)
+	redirectText := redirectResult.Content[0].(*mcp.TextContent).Text
+	if redirected.StatusCode != 302 || !strings.Contains(redirected.Location, "s.sysop.yy.com/login.html") || !strings.Contains(redirectText, "Location: https://s.sysop.yy.com/login.html") || !strings.Contains(redirected.Hint, refreshURL) || calls.Load() != before+1 {
+		t.Fatalf("上游 302 登录重定向未透传 Location 或未返回刷新链接：%+v text=%s", redirected, redirectText)
+	}
+	redirectToLogin.Store(false)
+	// 模拟用户完成登录后跳回 /auth/refreshed 携带新 Cookie，落地页返回成功且自动刷新数据库 Cookie。
+	u, _ := url.Parse(server.URL)
+	newCookies := ssoCookies(user.Username, user.UserID, cfg.SSOSecretSalt)
+	newCookies[0].Value = "ali%63e"
+	newCookies = append(newCookies,
+		&http.Cookie{Name: "browser_session", Value: "session-ali%63e", Path: "/"},
+		&http.Cookie{Name: "sysop_login_provider", Value: "baidu", Path: "/"},
+		&http.Cookie{Name: "baidu_sysop_access_token", Value: "token-ali%63e", Path: "/"})
+	alice.Jar.SetCookies(u, newCookies)
+	resp, err := alice.Get(server.URL + "/auth/refreshed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pageBuf bytes.Buffer
+	pageBuf.ReadFrom(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.Contains(pageBuf.String(), "SSO 登录凭据已更新") || !strings.Contains(pageBuf.String(), user.Username) {
+		t.Fatalf("/auth/refreshed 落地页异常：%d %s", resp.StatusCode, pageBuf.String())
+	}
+	assertResponse(mcpResponse(callMCP(false)), "ali%63e")
 	check(alice, "POST", path+"/publish", map[string]bool{"published": false}, nil, 200)
 	d.Approval = &ApprovalRule{Approver: "user", ApproverName: "bob"}
 	check(alice, "PUT", path, d, nil, 200)
