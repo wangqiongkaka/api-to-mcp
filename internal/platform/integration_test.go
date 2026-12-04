@@ -740,6 +740,118 @@ func TestPlatformIntegration(t *testing.T) {
 	if code := jsonRequest(t, admin, "GET", server.URL+"/api/user/me", nil, &me); code != 200 || me.Role != "admin" {
 		t.Fatal("原管理员被降级")
 	}
+	// 修改角色：权限、非法值、禁改本人、普通成员升管理员（含停用自动启用）、管理员降成员及 configuredAdmin 提醒。
+	var userList []struct {
+		User
+		ConfiguredAdmin bool `json:"configuredAdmin"`
+	}
+	if code := jsonRequest(t, admin, "GET", server.URL+"/api/users", nil, &userList); code != 200 {
+		t.Fatalf("读取用户列表失败：%d", code)
+	}
+	var adminUser User
+	var adminFlag, bobFlag bool
+	for _, item := range userList {
+		if item.Username == "admin" {
+			adminUser, adminFlag = item.User, item.ConfiguredAdmin
+		}
+		if item.Username == "bob" {
+			bobFlag = item.ConfiguredAdmin
+		}
+		if item.Username == "张三" {
+			chineseUser = item.User
+		}
+	}
+	if !adminFlag || bobFlag || adminUser.ID == 0 || chineseUser.ID == 0 {
+		t.Fatalf("用户列表 configuredAdmin 标记异常：admin=%v bob=%v", adminFlag, bobFlag)
+	}
+	if code := jsonRequest(t, chinese, "PATCH", fmt.Sprintf("%s/api/users/%d", server.URL, bobUser.ID), map[string]string{"role": "member"}, nil); code != 403 {
+		t.Fatalf("普通成员可修改角色：%d", code)
+	}
+	if code := jsonRequest(t, admin, "PATCH", fmt.Sprintf("%s/api/users/%d", server.URL, adminUser.ID), map[string]string{"role": "member"}, nil); code != 400 {
+		t.Fatalf("管理员可修改本人角色：%d", code)
+	}
+	if code := jsonRequest(t, admin, "PATCH", fmt.Sprintf("%s/api/users/%d", server.URL, chineseUser.ID), map[string]string{"role": "owner"}, nil); code != 400 {
+		t.Fatalf("非法角色值未被拒绝：%d", code)
+	}
+	if code := jsonRequest(t, admin, "PATCH", fmt.Sprintf("%s/api/users/%d", server.URL, chineseUser.ID), map[string]bool{"disabled": true}, nil); code != 200 {
+		t.Fatalf("停用成员失败：%d", code)
+	}
+	var roleResp struct {
+		OK              bool `json:"ok"`
+		ConfiguredAdmin bool `json:"configuredAdmin"`
+	}
+	if code := jsonRequest(t, admin, "PATCH", fmt.Sprintf("%s/api/users/%d", server.URL, chineseUser.ID), map[string]string{"role": "admin"}, &roleResp); code != 200 || !roleResp.OK || roleResp.ConfiguredAdmin {
+		t.Fatalf("停用成员升管理员失败：%d %+v", code, roleResp)
+	}
+	if code := jsonRequest(t, chinese, "GET", server.URL+"/api/user/me", nil, &me); code != 200 || me.Role != "admin" || me.Disabled {
+		t.Fatalf("升为管理员后角色或启用状态未生效：%d %+v", code, me)
+	}
+	if code := jsonRequest(t, admin, "PATCH", fmt.Sprintf("%s/api/users/%d", server.URL, chineseUser.ID), map[string]string{"role": "member"}, &roleResp); code != 200 || !roleResp.OK || roleResp.ConfiguredAdmin {
+		t.Fatalf("管理员降为成员失败：%d %+v", code, roleResp)
+	}
+	if code := jsonRequest(t, chinese, "GET", server.URL+"/api/users", nil, nil); code != 403 {
+		t.Fatalf("降为成员后仍可访问管理员接口：%d", code)
+	}
+	if code := jsonRequest(t, alice, "PATCH", fmt.Sprintf("%s/api/users/%d", server.URL, adminUser.ID), map[string]string{"role": "member"}, &roleResp); code != 200 || !roleResp.OK || !roleResp.ConfiguredAdmin {
+		t.Fatalf("降级 ADMIN_USERNAME 中的管理员未返回 configuredAdmin=true：%d %+v", code, roleResp)
+	}
+	if code := jsonRequest(t, alice, "PATCH", fmt.Sprintf("%s/api/users/%d", server.URL, adminUser.ID), map[string]string{"role": "admin"}, &roleResp); code != 200 || !roleResp.OK || !roleResp.ConfiguredAdmin {
+		t.Fatalf("恢复管理员角色失败：%d %+v", code, roleResp)
+	}
+	// 删除用户：权限、禁删本人、名下有接口阻断、删除成员并级联清除令牌、删除其他管理员与 configuredAdmin 提示。
+	if code := jsonRequest(t, chinese, "DELETE", fmt.Sprintf("%s/api/users/%d", server.URL, bobUser.ID), nil, nil); code != 403 {
+		t.Fatalf("普通成员可删除用户：%d", code)
+	}
+	if code := jsonRequest(t, admin, "DELETE", fmt.Sprintf("%s/api/users/%d", server.URL, adminUser.ID), nil, nil); code != 400 {
+		t.Fatalf("管理员可删除当前登录的自己：%d", code)
+	}
+	if code := jsonRequest(t, admin, "DELETE", server.URL+"/api/users/999999", nil, nil); code != 404 {
+		t.Fatalf("删除不存在的用户未返回 404：%d", code)
+	}
+	var chineseTool ToolRecord
+	if code := jsonRequest(t, chinese, "POST", server.URL+"/api/tools", Definition{Name: "block_delete_tool", Description: "阻止删除测试", URL: upstream.URL + "/ok", Method: "GET", TimeoutSeconds: 5}, &chineseTool); code != 201 {
+		t.Fatalf("成员创建草稿接口失败：%d", code)
+	}
+	var deleteErr map[string]string
+	if code := jsonRequest(t, admin, "DELETE", fmt.Sprintf("%s/api/users/%d", server.URL, chineseUser.ID), nil, &deleteErr); code != 409 || !strings.Contains(deleteErr["error"], "1 个接口配置") {
+		t.Fatalf("名下有接口的用户未被阻断删除：%d %v", code, deleteErr)
+	}
+	if code := jsonRequest(t, chinese, "DELETE", fmt.Sprintf("%s/api/tools/%d", server.URL, chineseTool.ID), nil, nil); code != 200 {
+		t.Fatalf("删除成员接口失败：%d", code)
+	}
+	var chineseToken struct {
+		ID    int64  `json:"id"`
+		Token string `json:"token"`
+	}
+	if code := jsonRequest(t, chinese, "POST", server.URL+"/api/tokens", map[string]string{"name": "chinese-token"}, &chineseToken); code != 201 {
+		t.Fatalf("成员创建令牌失败：%d", code)
+	}
+	chineseSession := connect(chineseToken.Token)
+	var deleteResp struct {
+		OK              bool `json:"ok"`
+		ConfiguredAdmin bool `json:"configuredAdmin"`
+	}
+	if code := jsonRequest(t, admin, "DELETE", fmt.Sprintf("%s/api/users/%d", server.URL, chineseUser.ID), nil, &deleteResp); code != 200 || !deleteResp.OK || deleteResp.ConfiguredAdmin {
+		t.Fatalf("删除无接口普通成员失败：%d %+v", code, deleteResp)
+	}
+	if _, err = chineseSession.ListTools(ctx, nil); err == nil {
+		t.Fatal("已删除用户的 MCP 令牌仍有效")
+	}
+	if code := jsonRequest(t, admin, "DELETE", fmt.Sprintf("%s/api/users/%d", server.URL, bobUser.ID), nil, &deleteErr); code != 409 {
+		t.Fatalf("名下有接口的其他管理员未被 409 阻断：%d %v", code, deleteErr)
+	}
+	if _, err := a.db.Exec(ctx, "DELETE FROM tools WHERE owner_id=$1", bobUser.ID); err != nil {
+		t.Fatal(err)
+	}
+	if code := jsonRequest(t, admin, "DELETE", fmt.Sprintf("%s/api/users/%d", server.URL, bobUser.ID), nil, &deleteResp); code != 200 || !deleteResp.OK || deleteResp.ConfiguredAdmin {
+		t.Fatalf("删除其他管理员失败：%d %+v", code, deleteResp)
+	}
+	if _, err := a.db.Exec(ctx, "DELETE FROM tools WHERE owner_id=$1", adminUser.ID); err != nil {
+		t.Fatal(err)
+	}
+	if code := jsonRequest(t, alice, "DELETE", fmt.Sprintf("%s/api/users/%d", server.URL, adminUser.ID), nil, &deleteResp); code != 200 || !deleteResp.OK || !deleteResp.ConfiguredAdmin {
+		t.Fatalf("删除 ADMIN_USERNAME 中的管理员未返回 configuredAdmin=true：%d %+v", code, deleteResp)
+	}
 }
 
 func TestGrafanaIntegration(t *testing.T) {

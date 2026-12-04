@@ -69,6 +69,7 @@ type App struct {
 	db            *pgxpool.Pool
 	cipher        cipher.AEAD
 	allowed       map[string]bool
+	admins        map[string]bool
 	ssoSecretSalt string
 	webDist       string
 	client        *http.Client
@@ -136,6 +137,7 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 	}
 	// 多个管理员用英文逗号分隔；SSO 用户名精确匹配，故逐项去除首尾空白后不再做其他归一化。
 	var admins []string
+	adminSet := map[string]bool{}
 	for _, name := range strings.Split(cfg.AdminUsername, ",") {
 		name = strings.TrimSpace(name)
 		if name == "" {
@@ -145,6 +147,7 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 			return nil, fmt.Errorf("ADMIN_USERNAME 含无效项，必须填写管理员的准确 SSO 用户名")
 		}
 		admins = append(admins, name)
+		adminSet[name] = true
 	}
 	if len(admins) == 0 {
 		return nil, fmt.Errorf("ADMIN_USERNAME 必须填写至少一位管理员的准确 SSO 用户名")
@@ -196,7 +199,7 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	a := &App{db: db, cipher: aead, allowed: allowed, ssoSecretSalt: cfg.SSOSecretSalt, webDist: cfg.WebDist,
+	a := &App{db: db, cipher: aead, allowed: allowed, admins: adminSet, ssoSecretSalt: cfg.SSOSecretSalt, webDist: cfg.WebDist,
 		client: &http.Client{Transport: transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		notifyClient: &http.Client{Timeout: 10 * time.Second}, feishuWebhook: cfg.FeishuWebhookURL,

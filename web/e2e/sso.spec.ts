@@ -1,7 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
-import { loginSSO, setSSOCookies } from "./sso";
+import { loginSSO, setSSOCookies, ssoAdminUsername } from "./sso";
 
 const loginPattern = "https://s.sysop.yy.com/login.html**";
 async function mockLogin(page: import("@playwright/test").Page) {
@@ -92,4 +92,128 @@ test("不同 SSO 账号的本地视图偏好隔离", async ({ page }) => {
   await page.setViewportSize({width:393,height:852});
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);
   await page.screenshot({path: resolve(import.meta.dirname, "../../docs/screenshots/sso-workspace-mobile.png"), fullPage: true});
+});
+
+test("令牌页拆分个人令牌与管理员其他用户令牌视图", async ({ page }) => {
+  const member = `token_member_${randomUUID().slice(0, 8)}`;
+  const memberTokenName = `成员令牌_${randomUUID().slice(0, 6)}`;
+  const adminTokenName = `管理员令牌_${randomUUID().slice(0, 6)}`;
+
+  await loginSSO(page, member);
+  await page.getByRole("button", { name: "连接与令牌", exact: true }).click();
+  const myPanel = page.getByRole("region", { name: "我的访问令牌" });
+  const otherPanel = page.getByRole("region", { name: "其他用户访问令牌" });
+  await expect(myPanel).toBeVisible();
+  await expect(otherPanel).toHaveCount(0);
+  await myPanel.getByLabel("令牌名称").fill(memberTokenName);
+  await myPanel.getByRole("button", { name: "创建令牌", exact: true }).click();
+  await expect(myPanel.getByRole("cell", { name: memberTokenName })).toBeVisible();
+
+  await loginSSO(page, ssoAdminUsername, "e2e-admin");
+  await page.getByRole("button", { name: "连接与令牌", exact: true }).click();
+  await expect(myPanel).toBeVisible();
+  await expect(otherPanel).toBeVisible();
+  await myPanel.getByLabel("令牌名称").fill(adminTokenName);
+  await myPanel.getByRole("button", { name: "创建令牌", exact: true }).click();
+  await expect(myPanel.locator(".token-reveal")).toBeVisible();
+
+  await expect(myPanel.getByRole("cell", { name: adminTokenName })).toBeVisible();
+  await expect(myPanel.getByRole("cell", { name: memberTokenName })).toHaveCount(0);
+  const memberRow = otherPanel.locator("tbody tr", { hasText: memberTokenName });
+  await expect(memberRow).toContainText(member);
+  await expect(otherPanel.getByRole("cell", { name: adminTokenName })).toHaveCount(0);
+
+  page.once("dialog", (dialog) => {
+    expect(dialog.message()).toContain(member);
+    dialog.accept();
+  });
+  await memberRow.getByRole("button", { name: "撤销", exact: true }).click();
+  await expect(otherPanel.getByRole("cell", { name: memberTokenName })).toHaveCount(0);
+  await expect(myPanel.locator(".token-reveal")).toBeVisible();
+  await expect(myPanel.getByRole("cell", { name: adminTokenName })).toBeVisible();
+
+  page.once("dialog", (dialog) => dialog.accept());
+  await myPanel.locator("tbody tr", { hasText: adminTokenName }).getByRole("button", { name: "撤销", exact: true }).click();
+  await expect(myPanel.getByRole("cell", { name: adminTokenName })).toHaveCount(0);
+});
+
+test("管理员删除用户：禁删本人、名下有接口阻断、无接口可删除", async ({ page }) => {
+  const memberWithTool = `del_busy_${randomUUID().slice(0, 8)}`;
+  const memberClean = `del_clean_${randomUUID().slice(0, 8)}`;
+
+  await loginSSO(page, memberWithTool);
+  const created = await page.evaluate(async () => {
+    const res = await fetch("/api/tools", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "block_user_delete",
+        description: "用于验证名下有接口时阻止删除用户",
+        url: "http://127.0.0.1:8099/ok",
+        method: "GET",
+        timeoutSeconds: 5,
+        parameters: [],
+      }),
+    });
+    return { status: res.status, body: await res.json() };
+  });
+  expect(created.status).toBe(201);
+
+  await loginSSO(page, memberClean);
+  await loginSSO(page, ssoAdminUsername, "e2e-admin");
+  await page.getByRole("button", { name: "用户管理", exact: true }).click();
+
+  const selfRow = page.locator("tbody tr", { hasText: ssoAdminUsername });
+  await expect(selfRow).toContainText("当前账户");
+  await expect(selfRow.getByRole("button", { name: "删除" })).toHaveCount(0);
+
+  const busyRow = page.locator("tbody tr", { hasText: memberWithTool });
+  page.once("dialog", (dialog) => dialog.accept());
+  await busyRow.getByRole("button", { name: "删除", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText("1 个接口配置");
+  await expect(busyRow).toBeVisible();
+
+  const cleanRow = page.locator("tbody tr", { hasText: memberClean });
+  page.once("dialog", (dialog) => dialog.accept());
+  await cleanRow.getByRole("button", { name: "删除", exact: true }).click();
+  await expect(page.getByRole("status")).toContainText("用户已删除");
+  await expect(page.locator("tbody tr", { hasText: memberClean })).toHaveCount(0);
+
+  // 清理测试工具和用户
+  await page.evaluate(async (id) => {
+    await fetch(`/api/tools/${id}`, { method: "DELETE" });
+  }, created.body.id);
+  page.once("dialog", (dialog) => dialog.accept());
+  await busyRow.getByRole("button", { name: "删除", exact: true }).click();
+  await expect(page.locator("tbody tr", { hasText: memberWithTool })).toHaveCount(0);
+});
+
+test("管理员修改用户角色：成员与管理员互转且不能修改本人", async ({ page }) => {
+  const target = `role_user_${randomUUID().slice(0, 8)}`;
+
+  await loginSSO(page, target);
+  await loginSSO(page, ssoAdminUsername, "e2e-admin");
+  await page.getByRole("button", { name: "用户管理", exact: true }).click();
+
+  const selfRow = page.locator("tbody tr", { hasText: ssoAdminUsername });
+  await expect(selfRow.getByRole("button", { name: /设为/ })).toHaveCount(0);
+
+  const row = page.locator("tbody tr", { hasText: target });
+  await expect(row).toContainText("成员");
+  page.once("dialog", (dialog) => dialog.accept());
+  await row.getByRole("button", { name: "设为管理员", exact: true }).click();
+  await expect(row).toContainText("管理员");
+  await expect(row.getByRole("button", { name: "设为成员", exact: true })).toBeVisible();
+  await expect(row.getByRole("button", { name: "停用账户", exact: true })).toHaveCount(0);
+
+  page.once("dialog", (dialog) => dialog.accept());
+  await row.getByRole("button", { name: "设为成员", exact: true }).click();
+  await expect(row).toContainText("成员");
+  await expect(row.getByRole("button", { name: "设为管理员", exact: true })).toBeVisible();
+  await expect(row.getByRole("button", { name: "停用账户", exact: true })).toBeVisible();
+
+  // 清理测试账号
+  page.once("dialog", (dialog) => dialog.accept());
+  await row.getByRole("button", { name: "删除", exact: true }).click();
+  await expect(page.locator("tbody tr", { hasText: target })).toHaveCount(0);
 });

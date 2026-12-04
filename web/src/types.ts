@@ -5,6 +5,7 @@ export interface User {
   username: string;
   role: "admin" | "member";
   disabled: boolean;
+  configuredAdmin?: boolean;
 }
 
 export interface Parameter {

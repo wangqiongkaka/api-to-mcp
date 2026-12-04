@@ -2,6 +2,7 @@ package platform
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -54,6 +55,7 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/tokens/{id}", a.tokens)
 	mux.HandleFunc("GET /api/users", a.users)
 	mux.HandleFunc("PATCH /api/users/{id}", a.users)
+	mux.HandleFunc("DELETE /api/users/{id}", a.users)
 	mux.HandleFunc("/mcp", a.serveMCP)
 	mux.HandleFunc("/", a.static)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -465,8 +467,67 @@ func (a *App) tokens(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) users(w http.ResponseWriter, r *http.Request) {
-	if currentUser(r).Role != "admin" {
+	actor := currentUser(r)
+	if actor.Role != "admin" {
 		fail(w, 403, "仅管理员可管理用户")
+		return
+	}
+	if r.Method == "DELETE" {
+		id, err := parseID(r.PathValue("id"))
+		if err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+		if id == actor.ID {
+			fail(w, 400, "不能删除当前登录的账户")
+			return
+		}
+		tx, err := a.db.Begin(r.Context())
+		if err != nil {
+			fail(w, 500, "删除用户失败")
+			return
+		}
+		defer tx.Rollback(r.Context())
+		var targetUsername, targetRole string
+		err = tx.QueryRow(r.Context(), "SELECT username,role FROM users WHERE id=$1 FOR UPDATE", id).Scan(&targetUsername, &targetRole)
+		if err != nil {
+			if isNotFound(err) {
+				fail(w, 404, "用户不存在")
+			} else {
+				fail(w, 500, "删除用户失败")
+			}
+			return
+		}
+		if targetRole == "admin" {
+			var adminCount int
+			// 锁住全部管理员行，避免并发删除把最后一位管理员删空。
+			if err = tx.QueryRow(r.Context(), "SELECT COUNT(*) FROM (SELECT id FROM users WHERE role='admin' FOR UPDATE) admins").Scan(&adminCount); err != nil {
+				fail(w, 500, "删除用户失败")
+				return
+			}
+			if adminCount <= 1 {
+				fail(w, 400, "至少需保留一位管理员账户")
+				return
+			}
+		}
+		var toolCount int
+		if err = tx.QueryRow(r.Context(), "SELECT COUNT(*) FROM tools WHERE owner_id=$1", id).Scan(&toolCount); err != nil {
+			fail(w, 500, "删除用户失败")
+			return
+		}
+		if toolCount > 0 {
+			fail(w, 409, fmt.Sprintf("该用户名下仍有 %d 个接口配置，请先删除相关接口后再删除用户", toolCount))
+			return
+		}
+		if _, err = tx.Exec(r.Context(), "DELETE FROM users WHERE id=$1", id); err != nil {
+			fail(w, 500, "删除用户失败")
+			return
+		}
+		if err = tx.Commit(r.Context()); err != nil {
+			fail(w, 500, "删除用户失败")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "configuredAdmin": a.admins[targetUsername]})
 		return
 	}
 	if r.Method == "PATCH" {
@@ -476,9 +537,22 @@ func (a *App) users(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var input struct {
-			Disabled bool `json:"disabled"`
+			Disabled *bool   `json:"disabled"`
+			Role     *string `json:"role"`
 		}
 		if !decode(w, r, &input) {
+			return
+		}
+		if input.Disabled == nil && input.Role == nil {
+			fail(w, 400, "请指定要修改的状态或角色")
+			return
+		}
+		if input.Role != nil && *input.Role != "admin" && *input.Role != "member" {
+			fail(w, 400, "角色只能为管理员或成员")
+			return
+		}
+		if input.Role != nil && id == actor.ID {
+			fail(w, 400, "不能修改当前登录账户的角色")
 			return
 		}
 		tx, err := a.db.Begin(r.Context())
@@ -487,26 +561,64 @@ func (a *App) users(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer tx.Rollback(r.Context())
-		tag, err := tx.Exec(r.Context(), "UPDATE users SET disabled=$1,sso_cookies=CASE WHEN $1 THEN NULL ELSE sso_cookies END WHERE id=$2 AND role='member'", input.Disabled, id)
+		var targetUsername, targetRole string
+		err = tx.QueryRow(r.Context(), "SELECT username,role FROM users WHERE id=$1 FOR UPDATE", id).Scan(&targetUsername, &targetRole)
 		if err != nil {
-			fail(w, 500, "更新用户失败")
+			if isNotFound(err) {
+				fail(w, 404, "用户不存在")
+			} else {
+				fail(w, 500, "更新用户失败")
+			}
 			return
 		}
-		if tag.RowsAffected() == 0 {
-			fail(w, 400, "用户不存在或属于受保护的管理员账户")
-			return
+		if input.Role != nil {
+			nextRole := *input.Role
+			if targetRole == "admin" && nextRole == "member" {
+				var adminCount int
+				if err = tx.QueryRow(r.Context(), "SELECT COUNT(*) FROM (SELECT id FROM users WHERE role='admin' FOR UPDATE) admins").Scan(&adminCount); err != nil {
+					fail(w, 500, "更新用户失败")
+					return
+				}
+				if adminCount <= 1 {
+					fail(w, 400, "至少需保留一位管理员账户")
+					return
+				}
+			}
+			// 升级为管理员时同步解除停用，避免出现无法在界面重新启用的停用管理员。
+			if nextRole == "admin" {
+				if _, err = tx.Exec(r.Context(), "UPDATE users SET role='admin',disabled=false WHERE id=$1", id); err != nil {
+					fail(w, 500, "更新用户失败")
+					return
+				}
+			} else {
+				if _, err = tx.Exec(r.Context(), "UPDATE users SET role='member' WHERE id=$1", id); err != nil {
+					fail(w, 500, "更新用户失败")
+					return
+				}
+			}
+			targetRole = nextRole
 		}
-		if input.Disabled {
-			if _, err = tx.Exec(r.Context(), "DELETE FROM access_tokens WHERE user_id=$1", id); err != nil {
-				fail(w, 500, "撤销令牌失败")
+		if input.Disabled != nil {
+			if targetRole != "member" {
+				fail(w, 400, "用户不存在或属于受保护的管理员账户")
 				return
+			}
+			if _, err = tx.Exec(r.Context(), "UPDATE users SET disabled=$1,sso_cookies=CASE WHEN $1 THEN NULL ELSE sso_cookies END WHERE id=$2 AND role='member'", *input.Disabled, id); err != nil {
+				fail(w, 500, "更新用户失败")
+				return
+			}
+			if *input.Disabled {
+				if _, err = tx.Exec(r.Context(), "DELETE FROM access_tokens WHERE user_id=$1", id); err != nil {
+					fail(w, 500, "撤销令牌失败")
+					return
+				}
 			}
 		}
 		if err = tx.Commit(r.Context()); err != nil {
 			fail(w, 500, "更新用户失败")
 			return
 		}
-		writeJSON(w, 200, map[string]bool{"ok": true})
+		writeJSON(w, 200, map[string]any{"ok": true, "configuredAdmin": a.admins[targetUsername]})
 		return
 	}
 	rows, err := a.db.Query(r.Context(), "SELECT id,username,role,disabled FROM users ORDER BY id")
@@ -515,14 +627,18 @@ func (a *App) users(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer rows.Close()
-	items := []User{}
+	type userItem struct {
+		User
+		ConfiguredAdmin bool `json:"configuredAdmin,omitempty"`
+	}
+	items := []userItem{}
 	for rows.Next() {
 		var u User
 		if err = rows.Scan(&u.ID, &u.Username, &u.Role, &u.Disabled); err != nil {
 			fail(w, 500, "读取用户失败")
 			return
 		}
-		items = append(items, u)
+		items = append(items, userItem{User: u, ConfiguredAdmin: a.admins[u.Username]})
 	}
 	if rows.Err() != nil {
 		fail(w, 500, "读取用户失败")

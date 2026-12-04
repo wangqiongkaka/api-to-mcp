@@ -185,6 +185,12 @@ const visibleTools = computed(() =>
 const publishedCount = computed(
   () => tools.value.filter((t) => t.published).length,
 );
+const myTokens = computed(() =>
+  tokens.value.filter((t) => t.owner === user.value?.username),
+);
+const otherTokens = computed(() =>
+  tokens.value.filter((t) => t.owner !== user.value?.username),
+);
 const schema = computed(() => {
   const properties: Record<string, unknown> = Object.create(null);
   const required: string[] = [];
@@ -1234,7 +1240,7 @@ async function revokeToken(t: AccessToken) {
   try {
     await api(`/tokens/${t.id}`, { method: "DELETE" });
     tokens.value = await api<AccessToken[]>("/tokens");
-    createdToken.value = "";
+    if (t.owner === user.value?.username) createdToken.value = "";
     notify("令牌已撤销");
   } catch (e) {
     error.value = message(e);
@@ -1242,6 +1248,7 @@ async function revokeToken(t: AccessToken) {
 }
 
 async function toggleUser(u: User) {
+  error.value = "";
   try {
     await api(`/users/${u.id}`, {
       method: "PATCH",
@@ -1249,6 +1256,65 @@ async function toggleUser(u: User) {
     });
     users.value = await api<User[]>("/users");
     notify(u.disabled ? "账户已启用" : "账户已停用，登录和 MCP 访问已失效");
+  } catch (e) {
+    error.value = message(e);
+  }
+}
+
+async function changeUserRole(u: User) {
+  const nextRole = u.role === "admin" ? "member" : "admin";
+  let prompt =
+    nextRole === "admin"
+      ? `确定将 ${u.username} 设为管理员吗？${u.disabled ? "该账户当前已停用，设为管理员后将同时启用。" : ""}`
+      : `确定将管理员 ${u.username} 改为普通成员吗？`;
+  if (nextRole === "member" && u.configuredAdmin) {
+    prompt +=
+      "\n\n提示：该账号仍在 ADMIN_USERNAME 配置中，下次服务重启后会自动恢复为管理员，请同步从配置中移除。";
+  }
+  if (!window.confirm(prompt)) return;
+  error.value = "";
+  try {
+    const result = await api<{ ok: boolean; configuredAdmin?: boolean }>(
+      `/users/${u.id}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ role: nextRole }),
+      },
+    );
+    users.value = await api<User[]>("/users");
+    if (nextRole === "admin") {
+      notify(`已将 ${u.username} 设为管理员`);
+    } else if (result.configuredAdmin) {
+      notify(
+        `已将 ${u.username} 改为成员（该账号仍在 ADMIN_USERNAME 中，请同步移除配置以免重启后恢复）`,
+      );
+    } else {
+      notify(`已将 ${u.username} 改为成员`);
+    }
+  } catch (e) {
+    error.value = message(e);
+  }
+}
+
+async function deleteUser(u: User) {
+  let prompt = `确定删除用户 ${u.username} 吗？删除后将同时撤销其全部 MCP 令牌，且无法恢复。`;
+  if (u.configuredAdmin) {
+    prompt +=
+      "\n\n提示：该账号仍在 ADMIN_USERNAME 配置中，下次服务重启后会自动重新创建为管理员，请同步从配置中移除。";
+  }
+  if (!window.confirm(prompt)) return;
+  error.value = "";
+  try {
+    const result = await api<{ ok: boolean; configuredAdmin?: boolean }>(
+      `/users/${u.id}`,
+      { method: "DELETE" },
+    );
+    users.value = await api<User[]>("/users");
+    notify(
+      result.configuredAdmin
+        ? "用户已删除（该账号仍在 ADMIN_USERNAME 中，请同步移除配置以免重启后恢复）"
+        : "用户已删除",
+    );
   } catch (e) {
     error.value = message(e);
   }
@@ -2745,11 +2811,13 @@ onUnmounted(() => {
             ><code>Authorization: Bearer &lt;你的访问令牌&gt;</code>
           </div>
         </section>
-        <section class="panel token-panel">
+        <section class="panel token-panel" aria-labelledby="my-tokens-heading">
           <div class="panel-heading">
             <div>
-              <h2>个人访问令牌</h2>
-              <p>完整令牌只展示一次。不要把它写进接口参数或分享给他人。</p>
+              <h2 id="my-tokens-heading">我的访问令牌</h2>
+              <p>
+                完整令牌只展示一次，仅归属当前账号，不会影响其他用户的令牌。不要把它写进接口参数或分享给他人。
+              </p>
             </div>
           </div>
           <form class="token-create" @submit.prevent="createToken">
@@ -2780,18 +2848,65 @@ onUnmounted(() => {
                 <tr>
                   <th>名称</th>
                   <th>令牌前缀</th>
-                  <th v-if="user.role === 'admin'">所属用户</th>
                   <th>创建时间</th>
                   <th>操作</th>
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="t in tokens" :key="t.id">
+                <tr v-for="t in myTokens" :key="t.id">
                   <td>{{ t.name }}</td>
                   <td>
                     <code>{{ t.prefix }}••••••••</code>
                   </td>
-                  <td v-if="user.role === 'admin'">
+                  <td>{{ date(t.createdAt) }}</td>
+                  <td>
+                    <button
+                      class="text-button danger-text"
+                      @click="revokeToken(t)"
+                    >
+                      撤销
+                    </button>
+                  </td>
+                </tr>
+                <tr v-if="!myTokens.length">
+                  <td colspan="4" class="no-results">
+                    尚未创建令牌。创建后即可连接你的 MCP 工具。
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+        <section
+          v-if="user.role === 'admin'"
+          class="panel token-panel"
+          aria-labelledby="other-tokens-heading"
+        >
+          <div class="panel-heading">
+            <div>
+              <h2 id="other-tokens-heading">其他用户访问令牌</h2>
+              <p>仅管理员可见，用于查看与管理其他成员的访问令牌。</p>
+            </div>
+            <span class="badge neutral">管理员视图</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>名称</th>
+                  <th>令牌前缀</th>
+                  <th>所属用户</th>
+                  <th>创建时间</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="t in otherTokens" :key="t.id">
+                  <td>{{ t.name }}</td>
+                  <td>
+                    <code>{{ t.prefix }}••••••••</code>
+                  </td>
+                  <td>
                     <span class="owner-name">{{ t.owner }}</span>
                   </td>
                   <td>{{ date(t.createdAt) }}</td>
@@ -2804,9 +2919,9 @@ onUnmounted(() => {
                     </button>
                   </td>
                 </tr>
-                <tr v-if="!tokens.length">
-                  <td :colspan="user.role === 'admin' ? 5 : 4" class="no-results">
-                    尚未创建令牌。创建后即可连接你的 MCP 工具。
+                <tr v-if="!otherTokens.length">
+                  <td colspan="5" class="no-results">
+                    暂无其他用户的访问令牌。
                   </td>
                 </tr>
               </tbody>
@@ -2829,7 +2944,7 @@ onUnmounted(() => {
             <div class="breadcrumb">管理 / 账户权限</div>
             <h1>用户管理</h1>
             <p>
-              成员可以自行注册。停用账户后，该账户的会话和 MCP 令牌将无法使用。
+              停用账户后，该账户的会话和 MCP 令牌将无法使用；删除账户前需先清理该用户名下的接口配置。
             </p>
           </div>
         </header>
@@ -2855,11 +2970,26 @@ onUnmounted(() => {
                     >{{ u.disabled ? "已停用" : "正常" }}</span
                   >
                 </td>
-                <td>
-                  <span v-if="u.role === 'admin'" class="muted">受保护账户</span
-                  ><button v-else class="text-button" @click="toggleUser(u)">
-                    {{ u.disabled ? "启用账户" : "停用账户" }}
-                  </button>
+                <td class="nowrap">
+                  <span v-if="u.id === user.id" class="muted">当前账户</span
+                  ><template v-else>
+                    <button class="text-button" @click="changeUserRole(u)">
+                      {{ u.role === "admin" ? "设为成员" : "设为管理员" }}
+                    </button>
+                    <button
+                      v-if="u.role !== 'admin'"
+                      class="text-button"
+                      @click="toggleUser(u)"
+                    >
+                      {{ u.disabled ? "启用账户" : "停用账户" }}
+                    </button>
+                    <button
+                      class="text-button danger-text"
+                      @click="deleteUser(u)"
+                    >
+                      删除
+                    </button>
+                  </template>
                 </td>
               </tr>
             </tbody>
