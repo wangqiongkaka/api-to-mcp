@@ -396,6 +396,12 @@ func TestPlatformIntegration(t *testing.T) {
 		check(admin, "PATCH", sharedPath+"/visibility", map[string]bool{}, nil, 400)
 		check(admin, "PATCH", sharedPath+"/visibility", share, nil, 200)
 		check(bob, "POST", ownPath+"/publish", publish, nil, 200)
+		check(admin, "PATCH", fmt.Sprintf("/api/tools/%d/visibility", tool.ID), map[string]bool{"public": false}, nil, 200)
+		var ordered []ToolRecord
+		check(admin, "GET", "/api/tools", nil, &ordered, 200)
+		if len(ordered) != 3 || ordered[0].ID != own.ID || ordered[1].ID != tool.ID || ordered[2].ID != shared.ID {
+			t.Fatalf("接口应按已发布优先、创建顺序倒序排列，更新旧接口不应置顶：%+v", ordered)
+		}
 		adminTools, err := adminSession.ListTools(ctx, nil)
 		if err != nil {
 			t.Fatal(err)
