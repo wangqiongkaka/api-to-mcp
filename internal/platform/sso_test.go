@@ -199,7 +199,7 @@ func TestSSOConfigRequired(t *testing.T) {
 
 func TestSSOCookieForwarding(t *testing.T) {
 	d := Definition{Name: "test", Description: "测试", URL: "https://api.yy.com/x", Method: "GET", TimeoutSeconds: 1, SSOCookie: true,
-		Parameters: []Parameter{{Name: "Cookie", In: "header", Type: "string", Fixed: true, Value: "lang=zh; sysop_privilege_user_name=stale; sysop_privilege_user_id=old; sysop_privilege_idcode=invalid"}}}
+		Parameters: []Parameter{{Name: "Cookie", In: "header", Type: "string", Fixed: true, Value: "lang=zh; sysop_privilege_user_name=stale; sysop_privilege_user_id=old; sysop_privilege_idcode=invalid; browser_session=stale"}}}
 	for host, ok := range map[string]bool{"yy.com": true, "a.b.YY.com": true, "evilyy.com": false, "yy.com.evil.com": false} {
 		d.URL = "https://" + host + "/x"
 		if err := d.Validate(); (err == nil) != ok {
@@ -214,7 +214,9 @@ func TestSSOCookieForwarding(t *testing.T) {
 		cookie.Value = strings.ReplaceAll(cookie.Value, "+", "%20")
 		source.AddCookie(cookie)
 	}
-	source.AddCookie(&http.Cookie{Name: "browser_session", Value: "unrelated-secret"})
+	source.AddCookie(&http.Cookie{Name: "browser_session", Value: "current-session"})
+	source.AddCookie(&http.Cookie{Name: "sysop_login_provider", Value: "baidu"})
+	source.AddCookie(&http.Cookie{Name: "baidu_sysop_access_token", Value: "current-access-token"})
 	caller.ssoCookies = source.Header.Get("Cookie")
 	r, _, _, err := a.prepare(context.Background(), d, caller, nil)
 	if err != nil {
@@ -227,15 +229,14 @@ func TestSSOCookieForwarding(t *testing.T) {
 	if c, err := r.Cookie("lang"); err != nil || c.Value != "zh" {
 		t.Fatal("固定 Cookie 被覆盖")
 	}
-	for _, name := range ssoCookieNames {
-		want, _ := source.Cookie(name)
-		got, err := r.Cookie(name)
+	for _, want := range source.Cookies() {
+		got, err := r.Cookie(want.Name)
 		if err != nil || got.Value != want.Value {
-			t.Fatalf("%s 未保留浏览器原值", name)
+			t.Fatalf("%s 未保留工作台当前请求的值", want.Name)
 		}
 	}
-	if len(r.Cookies()) != 4 {
-		t.Fatal("同名旧 SSO Cookie 未移除，或转发了无关的浏览器 Cookie")
+	if len(r.Cookies()) != 7 || !strings.HasPrefix(r.Header.Get("Cookie"), source.Header.Get("Cookie")) {
+		t.Fatal("未完整保留当前 Cookie 请求头，或未替换同名旧值")
 	}
 	wrongUser := caller
 	wrongUser.UserID = "9999"

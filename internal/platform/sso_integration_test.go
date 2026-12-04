@@ -29,6 +29,13 @@ func testSSOCookieCalls(t *testing.T, ctx context.Context, a *App, cfg Config, s
 		name, _ := r.Cookie("sysop_privilege_user_name")
 		id, _ := r.Cookie("sysop_privilege_user_id")
 		lang, _ := r.Cookie("lang")
+		provider, _ := r.Cookie("sysop_login_provider")
+		token, _ := r.Cookie("baidu_sysop_access_token")
+		session, _ := r.Cookie("browser_session")
+		if name == nil || provider == nil || token == nil || session == nil || provider.Value != "baidu" || token.Value != "token-"+name.Value || session.Value != "session-"+name.Value {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "缺少当前工作台的完整登录 Cookie"})
+			return
+		}
 		if name == nil || id == nil || lang == nil {
 			http.Error(w, "缺少 Cookie", 400)
 			return
@@ -72,7 +79,10 @@ func testSSOCookieCalls(t *testing.T, ctx context.Context, a *App, cfg Config, s
 		u, _ := url.Parse(server.URL)
 		cookies := ssoCookies(user.Username, user.UserID, cfg.SSOSecretSalt)
 		cookies[0].Value = rawName
-		cookies = append(cookies, &http.Cookie{Name: "browser_session", Value: "unrelated-browser-secret", Path: "/"})
+		cookies = append(cookies,
+			&http.Cookie{Name: "browser_session", Value: "session-" + rawName, Path: "/"},
+			&http.Cookie{Name: "sysop_login_provider", Value: "baidu", Path: "/"},
+			&http.Cookie{Name: "baidu_sysop_access_token", Value: "token-" + rawName, Path: "/"})
 		alice.Jar.SetCookies(u, cookies)
 		var me map[string]any
 		check(alice, "GET", "/api/user/me", nil, &me, 200)
@@ -85,8 +95,8 @@ func testSSOCookieCalls(t *testing.T, ctx context.Context, a *App, cfg Config, s
 	refresh("%61lice")
 	sealed := storedCookies()
 	plain, err := a.unseal(sealed)
-	if err != nil || !bytes.Contains(plain, []byte("%61lice")) || bytes.Contains(sealed, []byte("sysop_privilege")) || bytes.Contains(plain, []byte("browser_session")) {
-		t.Fatal("登录 Cookie 未加密保存原值，或保存了无关 Cookie")
+	if err != nil || !bytes.Contains(plain, []byte("%61lice")) || bytes.Contains(sealed, []byte("sysop_privilege")) || !bytes.Contains(plain, []byte("browser_session")) || !bytes.Contains(plain, []byte("baidu_sysop_access_token")) {
+		t.Fatal("未加密保存工作台的完整 Cookie")
 	}
 	check(alice, "GET", "/api/me", nil, nil, 200)
 	if !bytes.Equal(sealed, storedCookies()) {
@@ -112,7 +122,9 @@ func testSSOCookieCalls(t *testing.T, ctx context.Context, a *App, cfg Config, s
 	}
 	cookies, err := restarted.callerSSOCookies(ctx, user)
 	restarted.Close()
-	if err != nil || cookies[0].Value != "%61lice" {
+	stored := &http.Request{Header: http.Header{"Cookie": []string{cookies}}}
+	name, cookieErr := stored.Cookie("sysop_privilege_user_name")
+	if err != nil || cookieErr != nil || name.Value != "%61lice" {
 		t.Fatal("服务重启后无法读取最新登录 Cookie")
 	}
 	d := Definition{Name: "ssoCookieCall", Description: "测试真实登录凭据", Method: "POST", URL: origin + "/cookies", TimeoutSeconds: 2, SSOCookie: true,
@@ -124,8 +136,8 @@ func testSSOCookieCalls(t *testing.T, ctx context.Context, a *App, cfg Config, s
 	assertResponse := func(result CallResult, rawName string) {
 		t.Helper()
 		var got map[string]string
-		if result.StatusCode != 200 || json.Unmarshal([]byte(result.Body), &got) != nil || got["name"] != rawName || got["id"] != user.UserID || got["lang"] != "zh" || got["count"] != "4" {
-			t.Fatal("上游未收到申请人最新的原始 Cookie，或同名旧值/无关凭据被转发")
+		if result.StatusCode != 200 || json.Unmarshal([]byte(result.Body), &got) != nil || got["name"] != rawName || got["id"] != user.UserID || got["lang"] != "zh" || got["count"] != "7" {
+			t.Fatal("上游未收到申请人的最新完整 Cookie，或同名旧值未被替换")
 		}
 	}
 	var direct CallResult

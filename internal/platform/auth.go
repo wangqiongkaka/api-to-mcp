@@ -134,12 +134,7 @@ func (a *App) requireUser(next http.HandlerFunc) http.HandlerFunc {
 			fail(w, 403, "账号已被停用，请联系管理员")
 			return
 		}
-		var cookies []string
-		for _, name := range ssoCookieNames {
-			cookie, _ := r.Cookie(name) // ssoIdentity 已校验三个 Cookie。
-			cookies = append(cookies, cookie.String())
-		}
-		u.ssoCookies = strings.Join(cookies, "; ")
+		u.ssoCookies = strings.Join(r.Header.Values("Cookie"), "; ")
 		stored, decryptErr := a.unseal(sealed)
 		if decryptErr != nil || string(stored) != u.ssoCookies {
 			sealed, err = a.seal([]byte(u.ssoCookies))
@@ -162,38 +157,33 @@ func (a *App) requireUser(next http.HandlerFunc) http.HandlerFunc {
 }
 
 // callerSSOCookies 为网页请求使用本次凭据；MCP 和审批按调用者读取最新的加密凭据。
-func (a *App) callerSSOCookies(ctx context.Context, caller User) ([]*http.Cookie, error) {
+func (a *App) callerSSOCookies(ctx context.Context, caller User) (string, error) {
 	missing := errors.New("缺少有效的 SSO 登录凭据，请重新登录并访问工作台更新 Cookie")
 	header := caller.ssoCookies
 	if header == "" {
 		if caller.ID <= 0 || caller.UserID == "" {
-			return nil, missing
+			return "", missing
 		}
 		var sealed []byte
 		err := a.db.QueryRow(ctx, "SELECT sso_cookies FROM users WHERE id=$1 AND username=$2 AND sso_user_id=$3 AND NOT disabled", caller.ID, caller.Username, caller.UserID).Scan(&sealed)
 		if isNotFound(err) || (err == nil && len(sealed) == 0) {
-			return nil, missing
+			return "", missing
 		}
 		if err != nil {
-			return nil, errors.New("读取 SSO 登录凭据失败，请稍后重试")
+			return "", errors.New("读取 SSO 登录凭据失败，请稍后重试")
 		}
 		plain, err := a.unseal(sealed)
 		if err != nil {
-			return nil, missing
+			return "", missing
 		}
 		header = string(plain)
 	}
 	r := &http.Request{Header: http.Header{"Cookie": []string{header}}}
 	username, userID, valid := a.ssoIdentity(r)
 	if !valid || username != caller.Username || userID != caller.UserID {
-		return nil, missing
+		return "", missing
 	}
-	var cookies []*http.Cookie
-	for _, name := range ssoCookieNames {
-		cookie, _ := r.Cookie(name)
-		cookies = append(cookies, cookie)
-	}
-	return cookies, nil
+	return header, nil
 }
 
 func (a *App) userMe(w http.ResponseWriter, r *http.Request) {

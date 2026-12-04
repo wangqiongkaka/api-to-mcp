@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 
@@ -64,14 +63,11 @@ func (a *App) prepare(ctx context.Context, d Definition, caller User, args map[s
 			return nil, "", "", err
 		}
 		fixed := request.Cookies()
-		request.Header.Del("Cookie")
+		request.Header.Set("Cookie", cookies)
 		for _, cookie := range fixed {
-			if !slices.Contains(ssoCookieNames, cookie.Name) {
+			if _, err := request.Cookie(cookie.Name); err == http.ErrNoCookie {
 				request.AddCookie(cookie)
 			}
-		}
-		for _, cookie := range cookies {
-			request.AddCookie(cookie)
 		}
 	}
 	return request, resolvedFrom, resolvedTo, nil
