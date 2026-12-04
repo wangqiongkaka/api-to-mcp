@@ -189,7 +189,7 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 	for _, record := range tools {
 		id, name, description := record.ID, record.mcpName(user.ID), record.mcpDescription()
 		server.AddTool(&mcp.Tool{Name: name, Description: description, InputSchema: record.InputSchema()}, func(ctx context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			tool, err := a.getTool(ctx, id, User{ID: user.ID}, true)
+			tool, err := a.getTool(ctx, id, user, true)
 			if err != nil || !tool.Published || tool.mcpName(user.ID) != name {
 				return toolError("工具不存在或已停用"), nil
 			}

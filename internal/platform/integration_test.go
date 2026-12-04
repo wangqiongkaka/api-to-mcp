@@ -360,6 +360,11 @@ func TestPlatformIntegration(t *testing.T) {
 	if err != nil || persisted.Name != d.Name {
 		t.Fatal("数据库配置未持久化")
 	}
+	var adminToken struct{ Token string }
+	if code := jsonRequest(t, admin, "POST", server.URL+"/api/tokens", map[string]string{"name": "admin-client"}, &adminToken); code != 201 {
+		t.Fatal(code)
+	}
+	adminSession := connect(adminToken.Token)
 	t.Run("管理员共享接口与成员自有接口隔离", func(t *testing.T) {
 		var shared, own ToolRecord
 		check := func(client *http.Client, method, path string, body, out any, want int) {
@@ -391,6 +396,28 @@ func TestPlatformIntegration(t *testing.T) {
 		check(admin, "PATCH", sharedPath+"/visibility", map[string]bool{}, nil, 400)
 		check(admin, "PATCH", sharedPath+"/visibility", share, nil, 200)
 		check(bob, "POST", ownPath+"/publish", publish, nil, 200)
+		adminTools, err := adminSession.ListTools(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantNames := []string{tool.mcpName(shared.OwnerID), own.mcpName(shared.OwnerID)}
+		var names []string
+		for _, item := range adminTools.Tools {
+			names = append(names, item.Name)
+		}
+		slices.Sort(names)
+		slices.Sort(wantNames)
+		if !slices.Equal(names, wantNames) {
+			t.Fatalf("管理员应看到所有已发布工具且排除草稿：%v，预期 %v", names, wantNames)
+		}
+		result, err := adminSession.CallTool(ctx, &mcp.CallToolParams{Name: own.mcpName(shared.OwnerID), Arguments: args})
+		if err != nil || result.IsError || !strings.Contains(result.Content[0].(*mcp.TextContent).Text, "192.0.2.17") {
+			t.Fatalf("管理员无法调用他人的私有工具：%+v，%v", result, err)
+		}
+		result, err = bobSession.CallTool(ctx, &mcp.CallToolParams{Name: tool.mcpName(shared.OwnerID), Arguments: args})
+		if err == nil && (result == nil || !result.IsError) {
+			t.Fatal("普通成员可通过 MCP 调用他人的私有工具")
+		}
 
 		checkVisibility := func(visible bool) {
 			t.Helper()
@@ -657,6 +684,15 @@ func TestPlatformIntegration(t *testing.T) {
 		var stored []byte
 		if err := a.db.QueryRow(ctx, "SELECT arguments FROM approvals WHERE id=$1", adminTicket).Scan(&stored); err != nil || bytes.Contains(stored, []byte("192.0.2.15")) {
 			t.Fatalf("审批参数明文落库：%v", err)
+		}
+		private := shared
+		private.Name = "adminApprovedPrivate"
+		var privateRecord ToolRecord
+		check(alice, "POST", "/api/tools", private, &privateRecord, 201)
+		check(alice, "POST", fmt.Sprintf("/api/tools/%d/publish", privateRecord.ID), map[string]bool{"published": true}, nil, 200)
+		privateTicket := submit(adminSession, privateRecord.mcpName(sharedRecord.OwnerID), map[string]any{"host_ip": "192.0.2.20"})
+		if item := decide(admin, privateTicket, true, 200); item.Status != "executed" || approvedCalls.Load() != 6 {
+			t.Fatalf("管理员申请调用他人的私有工具应在批准后执行：%+v", item)
 		}
 		check(alice, "DELETE", toolPath, nil, nil, 200)
 		check(alice, "GET", fmt.Sprintf("/api/approvals/%d", own), nil, &detail, 200)

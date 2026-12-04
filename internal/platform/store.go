@@ -262,7 +262,7 @@ func (a *App) decrypt(data []byte) (Definition, error) {
 func (a *App) listTools(ctx context.Context, user User, publishedOnly bool) ([]ToolRecord, error) {
 	rows, err := a.db.Query(ctx, `SELECT t.id,t.owner_id,u.username,t.published,t.is_public,t.updated_at,t.definition
  FROM tools t JOIN users u ON u.id=t.owner_id
- WHERE (NOT $2 OR t.published) AND (($1 AND NOT $2) OR t.owner_id=$3 OR (t.is_public AND t.published))
+ WHERE (NOT $2 OR t.published) AND ($1 OR t.owner_id=$3 OR (t.is_public AND t.published))
  ORDER BY t.updated_at DESC,t.id DESC`, user.Role == "admin", publishedOnly, user.ID)
 	if err != nil {
 		return nil, err

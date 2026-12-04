@@ -344,10 +344,10 @@ func (a *App) runApproval(ctx context.Context, toolID *int64, requesterID int64,
 		return approvalOutcome{Error: "接口已删除，未执行"}
 	}
 	requester := User{ID: requesterID}
-	if err := a.db.QueryRow(ctx, "SELECT username,COALESCE(sso_user_id,''),disabled FROM users WHERE id=$1", requesterID).Scan(&requester.Username, &requester.UserID, &requester.Disabled); err != nil || requester.Disabled {
+	if err := a.db.QueryRow(ctx, "SELECT username,COALESCE(sso_user_id,''),role,disabled FROM users WHERE id=$1", requesterID).Scan(&requester.Username, &requester.UserID, &requester.Role, &requester.Disabled); err != nil || requester.Disabled {
 		return approvalOutcome{Error: "申请人账户已停用，未执行"}
 	}
-	tool, err := a.getTool(ctx, *toolID, User{ID: requesterID}, true)
+	tool, err := a.getTool(ctx, *toolID, requester, true)
 	if err != nil {
 		return approvalOutcome{Error: "接口已删除或申请人已无权调用，未执行"}
 	}
