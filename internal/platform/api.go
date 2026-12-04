@@ -487,7 +487,7 @@ func (a *App) users(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer tx.Rollback(r.Context())
-		tag, err := tx.Exec(r.Context(), "UPDATE users SET disabled=$1 WHERE id=$2 AND role='member'", input.Disabled, id)
+		tag, err := tx.Exec(r.Context(), "UPDATE users SET disabled=$1,sso_cookies=CASE WHEN $1 THEN NULL ELSE sso_cookies END WHERE id=$2 AND role='member'", input.Disabled, id)
 		if err != nil {
 			fail(w, 500, "更新用户失败")
 			return

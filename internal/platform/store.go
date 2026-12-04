@@ -35,11 +35,12 @@ type Config struct {
 }
 
 type User struct {
-	ID       int64  `json:"id"`
-	UserID   string `json:"userId,omitempty"`
-	Username string `json:"username"`
-	Role     string `json:"role"`
-	Disabled bool   `json:"disabled"`
+	ID         int64  `json:"id"`
+	UserID     string `json:"userId,omitempty"`
+	Username   string `json:"username"`
+	Role       string `json:"role"`
+	Disabled   bool   `json:"disabled"`
+	ssoCookies string
 }
 
 type ToolRecord struct {
@@ -85,6 +86,7 @@ CREATE TABLE IF NOT EXISTS users (
 );
 ALTER TABLE users ALTER COLUMN password_hash SET DEFAULT '';
 ALTER TABLE users ADD COLUMN IF NOT EXISTS sso_user_id TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS sso_cookies BYTEA;
 CREATE UNIQUE INDEX IF NOT EXISTS users_sso_user_id_idx ON users(sso_user_id);
 CREATE TABLE IF NOT EXISTS tools (
  id BIGSERIAL PRIMARY KEY, owner_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

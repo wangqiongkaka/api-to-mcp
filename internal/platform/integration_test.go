@@ -664,6 +664,9 @@ func TestPlatformIntegration(t *testing.T) {
 			t.Fatalf("删除接口后审批记录丢失：%+v", detail)
 		}
 	})
+	t.Run("真实 SSO Cookie 用于调试、MCP 和延迟审批", func(t *testing.T) {
+		testSSOCookieCalls(t, ctx, a, cfg, server, alice, bob, aliceUser, session)
+	})
 	type tokenItem struct {
 		ID    int64  `json:"id"`
 		Owner string `json:"owner"`
@@ -690,6 +693,10 @@ func TestPlatformIntegration(t *testing.T) {
 	disabledSession := connect(token.Token)
 	if code := jsonRequest(t, admin, "PATCH", fmt.Sprintf("%s/api/users/%d", server.URL, aliceUser.ID), map[string]bool{"disabled": true}, nil); code != 200 {
 		t.Fatal(code)
+	}
+	var savedCookies []byte
+	if err := a.db.QueryRow(ctx, "SELECT sso_cookies FROM users WHERE id=$1", aliceUser.ID).Scan(&savedCookies); err != nil || len(savedCookies) != 0 {
+		t.Fatal("停用用户时未清除已保存的 SSO Cookie")
 	}
 	if code := jsonRequest(t, alice, "GET", server.URL+"/api/me", nil, nil); code != 403 {
 		t.Fatal("停用用户的会话仍有效")

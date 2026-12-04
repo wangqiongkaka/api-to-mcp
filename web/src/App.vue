@@ -1740,7 +1740,7 @@ onUnmounted(() => {
                         /></div>
                       <div class="group-title">
                         <label class="check-label"><input v-model="editor.ssoCookie" type="checkbox" />附带调用者 SSO 登录 Cookie</label>
-                        <HelpHint label="SSO Cookie 说明" text="调用上游时自动附带调用者本人的 YY SSO 登录 Cookie（sysop_privilege_*），上游按调用者身份鉴权。仅支持 yy.com 及其子域的接口地址。" />
+                        <HelpHint label="SSO Cookie 说明" text="自动附带本人真实的 YY SSO 登录 Cookie，无需另填 Cookie 请求头。MCP 与审批复用最近一次访问工作台的登录凭据，审批使用申请人身份；重新登录后请返回工作台更新。仅支持 yy.com 及其子域。" />
                       </div></div>
                   </template>
                   <template v-else-if="editor.grafana">
@@ -2699,6 +2699,7 @@ onUnmounted(() => {
                     </template>
                     <template v-if="openApproval.result">
                       <h3>执行结果 · HTTP {{ openApproval.result.statusCode }} · {{ openApproval.result.durationMs }} ms</h3>
+                      <div v-if="openApproval.result.hint" class="alert warning" role="status">{{ openApproval.result.hint }}</div>
                       <pre>{{ formattedBody(openApproval.result.body) }}</pre>
                     </template>
                     <div v-if="openApproval.error" class="alert error" role="alert">{{ openApproval.error }}</div>

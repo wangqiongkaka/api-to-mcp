@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -22,7 +22,7 @@ type CallResult struct {
 	ContentType  string `json:"contentType"`
 	DurationMS   int64  `json:"durationMs"`
 	OutputMapped bool   `json:"outputMapped,omitempty"`
-	// Hint 汇总 Grafana 各查询的截断提示：调试页置顶显示；输出字段映射会丢掉结果里的 hint，MCP 调用时另附一段文本。
+	// Hint 汇总登录凭据或 Grafana 截断提示；输出字段映射后 MCP 另附文本。
 	Hint string `json:"hint,omitempty"`
 }
 
@@ -59,15 +59,19 @@ func (a *App) prepare(ctx context.Context, d Definition, caller User, args map[s
 		return nil, "", "", fmt.Errorf("该上游地址未获准访问，请联系管理员配置 UPSTREAM_ORIGINS")
 	}
 	if d.SSOCookie && !d.isGrafana() {
-		if caller.Username == "" || caller.UserID == "" || a.ssoSecretSalt == "" {
-			return nil, "", "", fmt.Errorf("调用者尚未通过 SSO 登录工作台，无法附带 SSO Cookie，请先登录工作台一次")
+		cookies, err := a.callerSSOCookies(ctx, caller)
+		if err != nil {
+			return nil, "", "", err
 		}
-		for name, value := range map[string]string{
-			"sysop_privilege_user_name": caller.Username,
-			"sysop_privilege_user_id":   caller.UserID,
-			"sysop_privilege_idcode":    ssoSignature(caller.Username, caller.UserID, a.ssoSecretSalt),
-		} {
-			request.AddCookie(&http.Cookie{Name: name, Value: url.QueryEscape(value)})
+		fixed := request.Cookies()
+		request.Header.Del("Cookie")
+		for _, cookie := range fixed {
+			if !slices.Contains(ssoCookieNames, cookie.Name) {
+				request.AddCookie(cookie)
+			}
+		}
+		for _, cookie := range cookies {
+			request.AddCookie(cookie)
 		}
 	}
 	return request, resolvedFrom, resolvedTo, nil
@@ -109,6 +113,9 @@ func (a *App) executeWithRaw(ctx context.Context, d Definition, caller User, arg
 		return result, fmt.Errorf("上游响应超过 2 MiB 限制")
 	}
 	result = CallResult{StatusCode: response.StatusCode, ContentType: response.Header.Get("Content-Type"), DurationMS: time.Since(start).Milliseconds()}
+	if d.SSOCookie && response.StatusCode == http.StatusUnauthorized {
+		result.Hint = "上游返回 401，SSO 登录状态可能已失效，请重新登录并访问工作台更新 Cookie；平台未自动重试，写操作请先核实上游执行状态。"
+	}
 	maxResultKiB := 0
 	if d.isGrafana() && d.Grafana != nil {
 		maxResultKiB = d.Grafana.MaxResultKiB
@@ -210,7 +217,11 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 				}
 				return &mcp.CallToolResult{Content: content, StructuredContent: json.RawMessage(result.Body)}, nil
 			}
-			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf("HTTP %d\n%s", result.StatusCode, result.Body)}}, StructuredContent: result, IsError: result.StatusCode < 200 || result.StatusCode >= 300}, nil
+			text := fmt.Sprintf("HTTP %d\n%s", result.StatusCode, result.Body)
+			if result.Hint != "" {
+				text += "\n" + result.Hint
+			}
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}, StructuredContent: result, IsError: result.StatusCode < 200 || result.StatusCode >= 300}, nil
 		})
 	}
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})

@@ -1,0 +1,239 @@
+package platform
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+func testSSOCookieCalls(t *testing.T, ctx context.Context, a *App, cfg Config, server *httptest.Server, alice, bob *http.Client, user User, session *mcp.ClientSession) {
+	t.Helper()
+	var calls atomic.Int32
+	var unauthorized atomic.Bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if unauthorized.Load() {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "未登录"})
+			return
+		}
+		name, _ := r.Cookie("sysop_privilege_user_name")
+		id, _ := r.Cookie("sysop_privilege_user_id")
+		lang, _ := r.Cookie("lang")
+		if name == nil || id == nil || lang == nil {
+			http.Error(w, "缺少 Cookie", 400)
+			return
+		}
+		writeJSON(w, 200, map[string]string{"name": name.Value, "id": id.Value, "lang": lang.Value, "count": fmt.Sprint(len(r.Cookies()))})
+	}))
+	defer upstream.Close()
+	const origin = "http://sso-upstream.yy.com"
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		if address != "sso-upstream.yy.com:80" {
+			return nil, fmt.Errorf("测试拒绝连接非模拟上游")
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, upstream.Listener.Addr().String())
+	}
+	previousClient := a.client
+	a.client = &http.Client{Transport: transport, CheckRedirect: previousClient.CheckRedirect}
+	a.allowed[origin] = true
+	defer func() {
+		a.client.CloseIdleConnections()
+		a.client = previousClient
+		delete(a.allowed, origin)
+	}()
+	check := func(c *http.Client, method, path string, body, out any, want int) {
+		t.Helper()
+		if code := jsonRequest(t, c, method, server.URL+path, body, out); code != want {
+			t.Fatalf("%s %s 返回 %d，预期 %d", method, path, code, want)
+		}
+	}
+	storedCookies := func() []byte {
+		t.Helper()
+		var sealed []byte
+		if err := a.db.QueryRow(ctx, "SELECT sso_cookies FROM users WHERE id=$1", user.ID).Scan(&sealed); err != nil {
+			t.Fatal(err)
+		}
+		return sealed
+	}
+	refresh := func(rawName string) {
+		t.Helper()
+		u, _ := url.Parse(server.URL)
+		cookies := ssoCookies(user.Username, user.UserID, cfg.SSOSecretSalt)
+		cookies[0].Value = rawName
+		cookies = append(cookies, &http.Cookie{Name: "browser_session", Value: "unrelated-browser-secret", Path: "/"})
+		alice.Jar.SetCookies(u, cookies)
+		var me map[string]any
+		check(alice, "GET", "/api/user/me", nil, &me, 200)
+		data, _ := json.Marshal(me)
+		if strings.Contains(string(data), "sysop_privilege") || strings.Contains(string(data), "ssoCookies") {
+			t.Fatal("用户信息向浏览器泄露了保存的凭据")
+		}
+	}
+	defer refresh(user.Username)
+	refresh("%61lice")
+	sealed := storedCookies()
+	plain, err := a.unseal(sealed)
+	if err != nil || !bytes.Contains(plain, []byte("%61lice")) || bytes.Contains(sealed, []byte("sysop_privilege")) || bytes.Contains(plain, []byte("browser_session")) {
+		t.Fatal("登录 Cookie 未加密保存原值，或保存了无关 Cookie")
+	}
+	check(alice, "GET", "/api/me", nil, nil, 200)
+	if !bytes.Equal(sealed, storedCookies()) {
+		t.Fatal("相同 Cookie 被重复写入数据库")
+	}
+	for _, invalid := range []struct {
+		id, salt string
+		status   int
+	}{{"9999", cfg.SSOSecretSalt, 403}, {user.UserID, "wrong-salt", 401}} {
+		request := httptest.NewRequest("GET", server.URL+"/api/user/me", nil)
+		for _, cookie := range ssoCookies(user.Username, invalid.id, invalid.salt) {
+			request.AddCookie(cookie)
+		}
+		response := httptest.NewRecorder()
+		a.Handler().ServeHTTP(response, request)
+		if response.Code != invalid.status || !bytes.Equal(sealed, storedCookies()) {
+			t.Fatal("无效签名或身份不匹配的请求覆盖了已保存凭据")
+		}
+	}
+	restarted, err := New(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookies, err := restarted.callerSSOCookies(ctx, user)
+	restarted.Close()
+	if err != nil || cookies[0].Value != "%61lice" {
+		t.Fatal("服务重启后无法读取最新登录 Cookie")
+	}
+	d := Definition{Name: "ssoCookieCall", Description: "测试真实登录凭据", Method: "POST", URL: origin + "/cookies", TimeoutSeconds: 2, SSOCookie: true,
+		Parameters: []Parameter{{Name: "Cookie", In: "header", Type: "string", Fixed: true, Value: "lang=zh; sysop_privilege_user_name=stale; sysop_privilege_user_id=old; sysop_privilege_idcode=invalid"}}}
+	var tool ToolRecord
+	check(alice, "POST", "/api/tools", d, &tool, 201)
+	path := fmt.Sprintf("/api/tools/%d", tool.ID)
+	defer check(alice, "DELETE", path, nil, nil, 200)
+	assertResponse := func(result CallResult, rawName string) {
+		t.Helper()
+		var got map[string]string
+		if result.StatusCode != 200 || json.Unmarshal([]byte(result.Body), &got) != nil || got["name"] != rawName || got["id"] != user.UserID || got["lang"] != "zh" || got["count"] != "4" {
+			t.Fatal("上游未收到申请人最新的原始 Cookie，或同名旧值/无关凭据被转发")
+		}
+	}
+	var direct CallResult
+	check(alice, "POST", path+"/call", map[string]any{"arguments": map[string]any{}}, &direct, 200)
+	assertResponse(direct, "%61lice")
+	check(alice, "POST", path+"/publish", map[string]bool{"published": true}, nil, 200)
+	callMCP := func(wantError bool) *mcp.CallToolResult {
+		t.Helper()
+		result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: d.Name, Arguments: map[string]any{}})
+		if err != nil || result == nil || result.IsError != wantError {
+			t.Fatalf("MCP 调用结果不符合预期：%v", err)
+		}
+		return result
+	}
+	mcpResponse := func(result *mcp.CallToolResult) CallResult {
+		t.Helper()
+		data, err := json.Marshal(result.StructuredContent)
+		var response CallResult
+		if err != nil || json.Unmarshal(data, &response) != nil {
+			t.Fatal("MCP 未返回接口调用结果")
+		}
+		return response
+	}
+	assertResponse(mcpResponse(callMCP(false)), "%61lice")
+	refresh("%61%6cice")
+	assertResponse(mcpResponse(callMCP(false)), "%61%6cice")
+	for _, damaged := range [][]byte{nil, []byte("corrupted-ciphertext")} {
+		if _, err := a.db.Exec(ctx, "UPDATE users SET sso_cookies=$1 WHERE id=$2", damaged, user.ID); err != nil {
+			t.Fatal(err)
+		}
+		before := calls.Load()
+		result := callMCP(true)
+		if !strings.Contains(result.Content[0].(*mcp.TextContent).Text, "重新登录") || calls.Load() != before {
+			t.Fatal("缺失或损坏凭据时仍访问了上游，或没有提示重新登录")
+		}
+		refresh("%61%6cice")
+	}
+	var bobCookies []byte
+	if err := a.db.QueryRow(ctx, "SELECT sso_cookies FROM users WHERE username='bob'").Scan(&bobCookies); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(ctx, "UPDATE users SET sso_cookies=$1 WHERE id=$2", bobCookies, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	before := calls.Load()
+	callMCP(true)
+	if calls.Load() != before {
+		t.Fatal("保存到错误用户名下的 Cookie 被发送给了上游")
+	}
+	refresh("%61%6cice")
+	unauthorized.Store(true)
+	before = calls.Load()
+	result := callMCP(true)
+	rejected := mcpResponse(result)
+	if rejected.StatusCode != 401 || !strings.Contains(rejected.Body, "未登录") || !strings.Contains(rejected.Hint, "重新登录") || !strings.Contains(result.Content[0].(*mcp.TextContent).Text, rejected.Hint) || calls.Load() != before+1 {
+		t.Fatal("上游 401 未保留响应、未提示登录，或发生了自动重试")
+	}
+	unauthorized.Store(false)
+	check(alice, "POST", path+"/publish", map[string]bool{"published": false}, nil, 200)
+	d.Approval = &ApprovalRule{Approver: "user", ApproverName: "bob"}
+	check(alice, "PUT", path, d, nil, 200)
+	check(alice, "POST", path+"/publish", map[string]bool{"published": true}, nil, 200)
+	submit := func() int64 {
+		t.Helper()
+		before := calls.Load()
+		result := callMCP(false)
+		data, _ := json.Marshal(result.StructuredContent)
+		var ticket struct{ ApprovalID int64 }
+		if json.Unmarshal(data, &ticket) != nil || ticket.ApprovalID == 0 || calls.Load() != before {
+			t.Fatal("审批提交未返回单号，或提交时已访问上游")
+		}
+		return ticket.ApprovalID
+	}
+	decide := func(id int64) Approval {
+		t.Helper()
+		var item Approval
+		check(bob, "POST", fmt.Sprintf("/api/approvals/%d/decision", id), map[string]bool{"approve": true}, &item, 200)
+		return item
+	}
+	id := submit()
+	refresh("al%69ce")
+	item := decide(id)
+	if item.Status != "executed" || item.Result == nil {
+		t.Fatal("凭据更新后的待审批单未执行")
+	}
+	assertResponse(*item.Result, "al%69ce")
+	id = submit()
+	if _, err := a.db.Exec(ctx, "UPDATE users SET sso_cookies=NULL WHERE id=$1", user.ID); err != nil {
+		t.Fatal(err)
+	}
+	before = calls.Load()
+	item = decide(id)
+	if item.Status != "failed" || !strings.Contains(item.Error, "重新登录") || calls.Load() != before {
+		t.Fatal("审批缺少申请人凭据时未阻止执行，或使用了审批人的 Cookie")
+	}
+	refresh("a%6cice")
+	unauthorized.Store(true)
+	id = submit()
+	before = calls.Load()
+	item = decide(id)
+	if item.Status != "upstream_error" || item.Result == nil || item.Result.StatusCode != 401 || !strings.Contains(item.Result.Hint, "重新登录") || calls.Load() != before+1 {
+		t.Fatal("审批上游 401 的状态或提示不正确，或发生了重试")
+	}
+	unauthorized.Store(false)
+	id = submit()
+	item = decide(id)
+	if item.Status != "executed" || item.Result == nil {
+		t.Fatal("更新登录凭据后重新提交的审批未恢复执行")
+	}
+	assertResponse(*item.Result, "a%6cice")
+}

@@ -21,6 +21,8 @@ type userKey struct{}
 
 const ssoLoginURL = "https://s.sysop.yy.com/login.html"
 
+var ssoCookieNames = []string{"sysop_privilege_user_name", "sysop_privilege_user_id", "sysop_privilege_idcode"}
+
 func validSSOIdentity(value string) bool {
 	return value != "" && len(value) <= 512 && utf8.ValidString(value) &&
 		strings.TrimSpace(value) == value && !strings.Contains(value, "|") &&
@@ -29,7 +31,7 @@ func validSSOIdentity(value string) bool {
 
 func (a *App) ssoIdentity(r *http.Request) (string, string, bool) {
 	values := make([]string, 3)
-	for i, name := range []string{"sysop_privilege_user_name", "sysop_privilege_user_id", "sysop_privilege_idcode"} {
+	for i, name := range ssoCookieNames {
 		cookie, err := r.Cookie(name)
 		if err != nil || len(cookie.Value) > 2048 {
 			return "", "", false
@@ -109,15 +111,16 @@ func (a *App) requireUser(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		var u User
-		err := a.db.QueryRow(r.Context(), `SELECT id,username,role,disabled,COALESCE(sso_user_id,'') FROM users WHERE username=$1`, username).
-			Scan(&u.ID, &u.Username, &u.Role, &u.Disabled, &u.UserID)
+		var sealed []byte
+		err := a.db.QueryRow(r.Context(), `SELECT id,username,role,disabled,COALESCE(sso_user_id,''),sso_cookies FROM users WHERE username=$1`, username).
+			Scan(&u.ID, &u.Username, &u.Role, &u.Disabled, &u.UserID, &sealed)
 		if isNotFound(err) || (err == nil && u.UserID == "") {
 			// 首次按同名关联；绑定后不允许其他 SSO 用户 ID 接管原账号。
 			err = a.db.QueryRow(r.Context(), `INSERT INTO users(username,sso_user_id,role) VALUES($1,$2,'member')
     ON CONFLICT(username) DO UPDATE SET sso_user_id=EXCLUDED.sso_user_id
     WHERE users.sso_user_id IS NULL OR users.sso_user_id=EXCLUDED.sso_user_id
-    RETURNING id,username,role,disabled,sso_user_id`, username, userID).
-				Scan(&u.ID, &u.Username, &u.Role, &u.Disabled, &u.UserID)
+    RETURNING id,username,role,disabled,sso_user_id,sso_cookies`, username, userID).
+				Scan(&u.ID, &u.Username, &u.Role, &u.Disabled, &u.UserID, &sealed)
 		}
 		if isNotFound(err) || isDuplicate(err) || (err == nil && u.UserID != userID) {
 			fail(w, 403, "SSO 身份与已关联账号不一致，请联系管理员")
@@ -131,8 +134,66 @@ func (a *App) requireUser(next http.HandlerFunc) http.HandlerFunc {
 			fail(w, 403, "账号已被停用，请联系管理员")
 			return
 		}
+		var cookies []string
+		for _, name := range ssoCookieNames {
+			cookie, _ := r.Cookie(name) // ssoIdentity 已校验三个 Cookie。
+			cookies = append(cookies, cookie.String())
+		}
+		u.ssoCookies = strings.Join(cookies, "; ")
+		stored, decryptErr := a.unseal(sealed)
+		if decryptErr != nil || string(stored) != u.ssoCookies {
+			sealed, err = a.seal([]byte(u.ssoCookies))
+			if err != nil {
+				fail(w, 503, "保存 SSO 登录凭据失败")
+				return
+			}
+			tag, err := a.db.Exec(r.Context(), "UPDATE users SET sso_cookies=$1 WHERE id=$2 AND sso_user_id=$3 AND NOT disabled", sealed, u.ID, u.UserID)
+			if err != nil {
+				fail(w, 503, "保存 SSO 登录凭据失败")
+				return
+			}
+			if tag.RowsAffected() == 0 {
+				fail(w, 403, "账户状态已变更，请重新登录")
+				return
+			}
+		}
 		next(w, r.WithContext(context.WithValue(r.Context(), userKey{}, u)))
 	}
+}
+
+// callerSSOCookies 为网页请求使用本次凭据；MCP 和审批按调用者读取最新的加密凭据。
+func (a *App) callerSSOCookies(ctx context.Context, caller User) ([]*http.Cookie, error) {
+	missing := errors.New("缺少有效的 SSO 登录凭据，请重新登录并访问工作台更新 Cookie")
+	header := caller.ssoCookies
+	if header == "" {
+		if caller.ID <= 0 || caller.UserID == "" {
+			return nil, missing
+		}
+		var sealed []byte
+		err := a.db.QueryRow(ctx, "SELECT sso_cookies FROM users WHERE id=$1 AND username=$2 AND sso_user_id=$3 AND NOT disabled", caller.ID, caller.Username, caller.UserID).Scan(&sealed)
+		if isNotFound(err) || (err == nil && len(sealed) == 0) {
+			return nil, missing
+		}
+		if err != nil {
+			return nil, errors.New("读取 SSO 登录凭据失败，请稍后重试")
+		}
+		plain, err := a.unseal(sealed)
+		if err != nil {
+			return nil, missing
+		}
+		header = string(plain)
+	}
+	r := &http.Request{Header: http.Header{"Cookie": []string{header}}}
+	username, userID, valid := a.ssoIdentity(r)
+	if !valid || username != caller.Username || userID != caller.UserID {
+		return nil, missing
+	}
+	var cookies []*http.Cookie
+	for _, name := range ssoCookieNames {
+		cookie, _ := r.Cookie(name)
+		cookies = append(cookies, cookie)
+	}
+	return cookies, nil
 }
 
 func (a *App) userMe(w http.ResponseWriter, r *http.Request) {

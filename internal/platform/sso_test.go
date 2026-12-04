@@ -199,7 +199,7 @@ func TestSSOConfigRequired(t *testing.T) {
 
 func TestSSOCookieForwarding(t *testing.T) {
 	d := Definition{Name: "test", Description: "测试", URL: "https://api.yy.com/x", Method: "GET", TimeoutSeconds: 1, SSOCookie: true,
-		Parameters: []Parameter{{Name: "Cookie", In: "header", Type: "string", Fixed: true, Value: "lang=zh"}}}
+		Parameters: []Parameter{{Name: "Cookie", In: "header", Type: "string", Fixed: true, Value: "lang=zh; sysop_privilege_user_name=stale; sysop_privilege_user_id=old; sysop_privilege_idcode=invalid"}}}
 	for host, ok := range map[string]bool{"yy.com": true, "a.b.YY.com": true, "evilyy.com": false, "yy.com.evil.com": false} {
 		d.URL = "https://" + host + "/x"
 		if err := d.Validate(); (err == nil) != ok {
@@ -209,22 +209,53 @@ func TestSSOCookieForwarding(t *testing.T) {
 	d.URL = "https://api.yy.com/x"
 	a := &App{allowed: map[string]bool{"https://api.yy.com": true}, ssoSecretSalt: "test-salt"}
 	caller := User{Username: "张三 a+b", UserID: "10086"}
+	source := httptest.NewRequest("GET", "/", nil)
+	for _, cookie := range ssoCookies(caller.Username, caller.UserID, a.ssoSecretSalt) {
+		cookie.Value = strings.ReplaceAll(cookie.Value, "+", "%20")
+		source.AddCookie(cookie)
+	}
+	source.AddCookie(&http.Cookie{Name: "browser_session", Value: "unrelated-secret"})
+	caller.ssoCookies = source.Header.Get("Cookie")
 	r, _, _, err := a.prepare(context.Background(), d, caller, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 上游与工作台使用同一套 SSO 校验，生成的 Cookie 必须能被原样认出。
+	// 保留浏览器原始编码；重新生成会将 %20 改为 +，无法通过下面的比较。
 	if name, id, valid := a.ssoIdentity(r); !valid || name != caller.Username || id != caller.UserID {
 		t.Fatalf("SSO Cookie 无法通过校验：%q %q %v", name, id, valid)
 	}
 	if c, err := r.Cookie("lang"); err != nil || c.Value != "zh" {
 		t.Fatal("固定 Cookie 被覆盖")
 	}
+	for _, name := range ssoCookieNames {
+		want, _ := source.Cookie(name)
+		got, err := r.Cookie(name)
+		if err != nil || got.Value != want.Value {
+			t.Fatalf("%s 未保留浏览器原值", name)
+		}
+	}
+	if len(r.Cookies()) != 4 {
+		t.Fatal("同名旧 SSO Cookie 未移除，或转发了无关的浏览器 Cookie")
+	}
+	wrongUser := caller
+	wrongUser.UserID = "9999"
+	if _, _, _, err := a.prepare(context.Background(), d, wrongUser, nil); err == nil {
+		t.Fatal("其他用户的 Cookie 被用于调用")
+	}
 	if _, _, _, err := a.prepare(context.Background(), d, User{Username: "old"}, nil); err == nil {
 		t.Fatal("未绑定 SSO 的调用者被附带 Cookie")
 	}
 	d.SSOCookie = false
+	d.Parameters = nil
 	if r, _, _, err = a.prepare(context.Background(), d, caller, nil); err != nil || strings.Contains(r.Header.Get("Cookie"), "sysop_privilege") {
 		t.Fatal("未开启时不应附带 SSO Cookie")
+	}
+}
+
+func TestSSOCookieRequiresLoginCookie(t *testing.T) {
+	a := &App{allowed: map[string]bool{"https://api.yy.com": true}, ssoSecretSalt: "test-salt"}
+	d := Definition{Name: "test", Description: "测试", TimeoutSeconds: 1, URL: "https://api.yy.com/x", Method: "GET", SSOCookie: true}
+	if _, _, _, err := a.prepare(context.Background(), d, User{Username: "alice", UserID: "1001"}, nil); err == nil {
+		t.Fatal("只有账号身份、没有真实登录 Cookie 时仍生成了替代凭据")
 	}
 }

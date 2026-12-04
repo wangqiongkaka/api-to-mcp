@@ -1,5 +1,23 @@
 # 开发验收记录
 
+## 2026-12-04：真实 SSO Cookie 复用与后台凭据更新
+
+范围：替换生成签名 Cookie 的调用逻辑。网页认证成功后按用户加密保存三个真实 SSO Cookie，保留原始编码；网页试调用使用本次凭据，MCP 使用令牌所属用户保存的最新凭据，审批在执行时读取申请人的最新凭据。同名固定 SSO Cookie 被替换，其他固定 Cookie 保留，无关浏览器 Cookie 不保存、不转发。
+
+用户已确认：保存的凭据不设本地期限，由上游判断登录是否有效。重新登录并返回工作台后更新；缺失或不可解密时拒绝调用并提示登录。审批执行前缺少凭据记为「未执行」，更新后重新提交。HTTP 401 保留上游响应、提示重新登录，不自动重试，也不全局删除其他上游可能仍接受的凭据。停用账户时清除保存的凭据并撤销 MCP Token。
+
+已执行并通过：
+
+- 先运行 `go test ./internal/platform -run '^TestSSOCookieRequiresLoginCookie$' -count=1`，确认旧实现会错误生成替代凭据，测试失败；实现替换后通过。
+- `go test -race ./... -count=1 -json`，独立 `api_to_mcp_test` 数据库实际执行平台/MCP、Grafana 集成测试，共 188 项通过，无失败或跳过。
+- 新增真实 HTTP 与 MCP 集成路径：Cookie 加密落库、重启后读取、相同值不重复写库、非法签名和账号不匹配不能覆盖、原始编码保留、无关 Cookie 过滤、同名固定 Cookie 替换、已有 MCP Token 使用更新凭据、缓存缺失/损坏/串号拒绝调用、审批使用申请人执行时最新 Cookie、缺失凭据不执行、HTTP 401 保留响应并提示且只请求一次、重新登录后重新提交恢复执行、停用清除凭据。
+- `go vet ./...`、`git diff --check`、`npm --prefix web run build`（含类型检查与生产构建）。
+- 无界面 Chrome：`e2e/sso.spec.ts` 和 `e2e/sso-cookie.spec.ts` 共 8 项通过，覆盖登录保护与跳转、登录异常和禁用处理、配置保存、调试与审批结果的 401 提示呈现。
+
+截图已自行核对，未见遮挡、截断或溢出：[调试登录失效提示](screenshots/sso-cookie-expired.png)、[审批登录失效提示](screenshots/sso-cookie-approval-expired.png)。两张截图使用浏览器拦截的模拟响应核对渲染；真实凭据传递和上游 401 路径由 Go 集成测试中的本地模拟上游验证，不代表公司真实接口的结果。
+
+未执行：真实 YY SSO/上游联调、其余工作台浏览器用例、部署；本地真实 SSO 的域名与回调配置未变更。已 fetch 并确认 `origin/main`（`0fddc05`）全部合入当前 `yy`，无冲突；未提交、未推送。
+
 ## 2026-12-04：HTTP 接口附带调用者 SSO Cookie
 
 范围：HTTP 接口新增「附带调用者 SSO 登录 Cookie」开关；试调用、MCP 调用、审批执行均为调用者本人（审批为申请人）生成 `sysop_privilege_*` 三个 Cookie；仅 `yy.com` 及其子域可开启；未绑定 SSO 用户 ID 的调用者被拒绝。
