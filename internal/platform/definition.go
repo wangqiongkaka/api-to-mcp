@@ -37,6 +37,7 @@ type Definition struct {
 	TimeoutSeconds int            `json:"timeoutSeconds"`
 	WholeBody      bool           `json:"wholeBody,omitempty"`
 	BodyTemplate   string         `json:"bodyTemplate,omitempty"`
+	SSOCookie      bool           `json:"ssoCookie,omitempty"` // 为调用者本人生成 YY SSO Cookie 附带到上游请求
 	Grafana        *GrafanaConfig `json:"grafana,omitempty"`
 	Parameters     []Parameter    `json:"parameters"`
 	OutputFields   []OutputField  `json:"outputFields,omitempty"`
@@ -65,6 +66,7 @@ func (d *Definition) normalize() {
 		d.Method = ""
 		d.WholeBody = false
 		d.BodyTemplate = ""
+		d.SSOCookie = false
 		if d.Grafana != nil {
 			d.Grafana.DefaultFrom = strings.TrimSpace(d.Grafana.DefaultFrom)
 			d.Grafana.DefaultTo = strings.TrimSpace(d.Grafana.DefaultTo)
@@ -157,6 +159,10 @@ func (d Definition) Validate() error {
 	}
 	if _, err := url.ParseQuery(u.RawQuery); err != nil {
 		return fmt.Errorf("URL 查询参数编码错误")
+	}
+	// SSO 签名不过期、泄露后无法撤销，只允许发往 YY 内部域名。
+	if host := strings.ToLower(u.Hostname()); d.SSOCookie && host != "yy.com" && !strings.HasSuffix(host, ".yy.com") {
+		return fmt.Errorf("附带 SSO Cookie 仅支持 yy.com 及其子域的接口地址")
 	}
 	switch d.Method {
 	case "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS":

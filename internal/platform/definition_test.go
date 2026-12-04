@@ -385,24 +385,24 @@ func TestUpstreamBoundaries(t *testing.T) {
 	defer upstream.Close()
 	a := &App{allowed: map[string]bool{upstream.URL: true}, client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	d := Definition{Name: "test", Description: "测试", URL: upstream.URL, Method: "GET", TimeoutSeconds: 1}
-	if _, err := a.execute(context.Background(), d, nil); err != nil {
+	if _, err := a.execute(context.Background(), d, User{}, nil); err != nil {
 		t.Fatal(err)
 	}
 	d.URL = target.URL
-	if _, err := a.execute(context.Background(), d, nil); err == nil {
+	if _, err := a.execute(context.Background(), d, User{}, nil); err == nil {
 		t.Fatal("未批准地址被接受")
 	}
 	d.URL = upstream.URL + "/redirect"
-	result, err := a.execute(context.Background(), d, nil)
+	result, err := a.execute(context.Background(), d, User{}, nil)
 	if err != nil || result.StatusCode != 302 {
 		t.Fatal("重定向边界错误")
 	}
 	d.URL = upstream.URL + "/large"
-	if _, err = a.execute(context.Background(), d, nil); err == nil {
+	if _, err = a.execute(context.Background(), d, User{}, nil); err == nil {
 		t.Fatal("超大响应被接受")
 	}
 	d.URL = upstream.URL + "/slow"
-	if _, err = a.execute(context.Background(), d, nil); err == nil {
+	if _, err = a.execute(context.Background(), d, User{}, nil); err == nil {
 		t.Fatal("超时请求被接受")
 	}
 }

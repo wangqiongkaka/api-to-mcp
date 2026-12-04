@@ -111,6 +111,7 @@ export interface Definition {
   method: string;
   timeoutSeconds: number;
   bodyTemplate?: string;
+  ssoCookie?: boolean;
   grafana?: GrafanaConfig;
   parameters: Parameter[];
   outputFields?: OutputField[];
@@ -319,6 +320,7 @@ export function definitionOf(d: Definition): Definition {
     method: d.method ?? (isGrafana ? "" : "GET"),
     timeoutSeconds: d.timeoutSeconds,
     bodyTemplate: d.bodyTemplate,
+    ssoCookie: !isGrafana && d.ssoCookie ? true : undefined,
     grafana: isGrafana
       ? {
           connectionId: d.grafana?.connectionId ?? 0,

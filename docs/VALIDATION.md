@@ -1,5 +1,19 @@
 # 开发验收记录
 
+## 2026-12-04：HTTP 接口附带调用者 SSO Cookie
+
+范围：HTTP 接口新增「附带调用者 SSO 登录 Cookie」开关；试调用、MCP 调用、审批执行均为调用者本人（审批为申请人）生成 `sysop_privilege_*` 三个 Cookie；仅 `yy.com` 及其子域可开启；未绑定 SSO 用户 ID 的调用者被拒绝。
+
+已执行并通过：
+
+- `go test -race ./... -count=1`，使用独立 `api_to_mcp_test` 数据库，平台/MCP 与 Grafana 集成测试均实际执行；新增 `TestSSOCookieForwarding` 覆盖域名边界、生成的 Cookie 经 `ssoIdentity` 原样校验通过（含中文、空格与 `+`）、固定 Cookie 保留、未绑定拒绝、未开启不附带。
+- `go vet ./...`、`git diff --check`、`npm --prefix web run build`。
+- 无界面浏览器 17 项通过：新增 `e2e/sso-cookie.spec.ts`（非 yy.com 地址保存被拒、yy.com 保存后重新打开仍勾选）及原有 SSO、工作台用例。
+
+未执行：开关开启时的 MCP 与审批端到端调用（测试上游不在 yy.com 下，注入由单元测试覆盖）；真实 YY 上游联调。
+
+截图：[编辑页桌面](screenshots/editor-desktop.png)、[编辑页手机](screenshots/editor-mobile.png)。
+
 ## 2026-12-03：YY SSO 接入
 
 范围：完全替换本地密码登录及注册；首次按用户名精确关联旧账号并锁定 SSO 用户 ID；保留角色、禁用状态及业务数据关联，移除退出入口。部署配置与行为见 README 的 SSO 章节。

@@ -1737,7 +1737,11 @@ onUnmounted(() => {
                           type="url"
                           placeholder="https://api.example.com/users/{id}"
                           aria-label="接口地址"
-                        /></div></div>
+                        /></div>
+                      <div class="group-title">
+                        <label class="check-label"><input v-model="editor.ssoCookie" type="checkbox" />附带调用者 SSO 登录 Cookie</label>
+                        <HelpHint label="SSO Cookie 说明" text="调用上游时自动附带调用者本人的 YY SSO 登录 Cookie（sysop_privilege_*），上游按调用者身份鉴权。仅支持 yy.com 及其子域的接口地址。" />
+                      </div></div>
                   </template>
                   <template v-else-if="editor.grafana">
                     <div class="grafana-connection-row">

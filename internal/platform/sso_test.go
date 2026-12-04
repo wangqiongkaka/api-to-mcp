@@ -196,3 +196,35 @@ func TestSSOConfigRequired(t *testing.T) {
 		})
 	}
 }
+
+func TestSSOCookieForwarding(t *testing.T) {
+	d := Definition{Name: "test", Description: "测试", URL: "https://api.yy.com/x", Method: "GET", TimeoutSeconds: 1, SSOCookie: true,
+		Parameters: []Parameter{{Name: "Cookie", In: "header", Type: "string", Fixed: true, Value: "lang=zh"}}}
+	for host, ok := range map[string]bool{"yy.com": true, "a.b.YY.com": true, "evilyy.com": false, "yy.com.evil.com": false} {
+		d.URL = "https://" + host + "/x"
+		if err := d.Validate(); (err == nil) != ok {
+			t.Fatalf("%s 域名校验错误：%v", host, err)
+		}
+	}
+	d.URL = "https://api.yy.com/x"
+	a := &App{allowed: map[string]bool{"https://api.yy.com": true}, ssoSecretSalt: "test-salt"}
+	caller := User{Username: "张三 a+b", UserID: "10086"}
+	r, _, _, err := a.prepare(context.Background(), d, caller, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 上游与工作台使用同一套 SSO 校验，生成的 Cookie 必须能被原样认出。
+	if name, id, valid := a.ssoIdentity(r); !valid || name != caller.Username || id != caller.UserID {
+		t.Fatalf("SSO Cookie 无法通过校验：%q %q %v", name, id, valid)
+	}
+	if c, err := r.Cookie("lang"); err != nil || c.Value != "zh" {
+		t.Fatal("固定 Cookie 被覆盖")
+	}
+	if _, _, _, err := a.prepare(context.Background(), d, User{Username: "old"}, nil); err == nil {
+		t.Fatal("未绑定 SSO 的调用者被附带 Cookie")
+	}
+	d.SSOCookie = false
+	if r, _, _, err = a.prepare(context.Background(), d, caller, nil); err != nil || strings.Contains(r.Header.Get("Cookie"), "sysop_privilege") {
+		t.Fatal("未开启时不应附带 SSO Cookie")
+	}
+}

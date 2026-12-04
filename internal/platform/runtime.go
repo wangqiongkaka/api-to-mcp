@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -25,8 +26,8 @@ type CallResult struct {
 	Hint string `json:"hint,omitempty"`
 }
 
-// prepare 构造上游请求并确认目标源地址已获准访问。
-func (a *App) prepare(ctx context.Context, d Definition, args map[string]any) (*http.Request, string, string, error) {
+// prepare 构造上游请求并确认目标源地址已获准访问；开启 SSOCookie 时附带 caller 的 YY SSO Cookie。
+func (a *App) prepare(ctx context.Context, d Definition, caller User, args map[string]any) (*http.Request, string, string, error) {
 	var (
 		request      *http.Request
 		resolvedFrom string
@@ -57,16 +58,28 @@ func (a *App) prepare(ctx context.Context, d Definition, args map[string]any) (*
 	if !a.originAllowed(request.URL.Scheme + "://" + request.URL.Host) {
 		return nil, "", "", fmt.Errorf("该上游地址未获准访问，请联系管理员配置 UPSTREAM_ORIGINS")
 	}
+	if d.SSOCookie && !d.isGrafana() {
+		if caller.Username == "" || caller.UserID == "" || a.ssoSecretSalt == "" {
+			return nil, "", "", fmt.Errorf("调用者尚未通过 SSO 登录工作台，无法附带 SSO Cookie，请先登录工作台一次")
+		}
+		for name, value := range map[string]string{
+			"sysop_privilege_user_name": caller.Username,
+			"sysop_privilege_user_id":   caller.UserID,
+			"sysop_privilege_idcode":    ssoSignature(caller.Username, caller.UserID, a.ssoSecretSalt),
+		} {
+			request.AddCookie(&http.Cookie{Name: name, Value: url.QueryEscape(value)})
+		}
+	}
 	return request, resolvedFrom, resolvedTo, nil
 }
 
-func (a *App) execute(ctx context.Context, d Definition, args map[string]any) (CallResult, error) {
-	return a.executeWithRaw(ctx, d, args, false)
+func (a *App) execute(ctx context.Context, d Definition, caller User, args map[string]any) (CallResult, error) {
+	return a.executeWithRaw(ctx, d, caller, args, false)
 }
 
-func (a *App) executeWithRaw(ctx context.Context, d Definition, args map[string]any, includeRaw bool) (CallResult, error) {
+func (a *App) executeWithRaw(ctx context.Context, d Definition, caller User, args map[string]any, includeRaw bool) (CallResult, error) {
 	var result CallResult
-	request, resolvedFrom, resolvedTo, err := a.prepare(ctx, d, args)
+	request, resolvedFrom, resolvedTo, err := a.prepare(ctx, d, caller, args)
 	if err != nil {
 		return result, err
 	}
@@ -155,7 +168,7 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var user User
-	err := a.db.QueryRow(r.Context(), `SELECT u.id,u.username,u.role,u.disabled FROM access_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=$1 AND NOT u.disabled`, hashToken(strings.TrimPrefix(authorization, "Bearer "))).Scan(&user.ID, &user.Username, &user.Role, &user.Disabled)
+	err := a.db.QueryRow(r.Context(), `SELECT u.id,u.username,u.role,u.disabled,COALESCE(u.sso_user_id,'') FROM access_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=$1 AND NOT u.disabled`, hashToken(strings.TrimPrefix(authorization, "Bearer "))).Scan(&user.ID, &user.Username, &user.Role, &user.Disabled, &user.UserID)
 	if err != nil {
 		if isNotFound(err) {
 			fail(w, 401, "MCP 令牌无效或已撤销")
@@ -186,7 +199,7 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 			if tool.Approval != nil && !tool.isGrafana() {
 				return a.submitApproval(ctx, user, tool, args), nil
 			}
-			result, err := a.execute(ctx, tool.Definition, args)
+			result, err := a.execute(ctx, tool.Definition, user, args)
 			if err != nil {
 				return toolError(err.Error()), nil
 			}

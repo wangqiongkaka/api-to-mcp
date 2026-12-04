@@ -87,7 +87,7 @@ func definitionHash(d Definition) []byte {
 
 // submitApproval 校验并冻结 MCP 调用参数，生成待审批单，不访问上游。
 func (a *App) submitApproval(ctx context.Context, user User, tool ToolRecord, args map[string]any) *mcp.CallToolResult {
-	if _, _, _, err := a.prepare(ctx, tool.Definition, args); err != nil {
+	if _, _, _, err := a.prepare(ctx, tool.Definition, user, args); err != nil {
 		return toolError(err.Error())
 	}
 	var approverID *int64
@@ -240,7 +240,10 @@ func (a *App) approvalDetail(ctx context.Context, id int64, u User) (Approval, e
 		if tool, err := a.getTool(ctx, *item.ToolID, u, false); err == nil && tool.manageableBy(u) {
 			var values map[string]any
 			if json.Unmarshal(item.Arguments, &values) == nil {
-				if request, _, _, err := a.prepare(ctx, tool.Definition, values); err == nil {
+				// 预览不展示请求头，不需要生成 SSO 凭据。
+				d := tool.Definition
+				d.SSOCookie = false
+				if request, _, _, err := a.prepare(ctx, d, User{}, values); err == nil {
 					preview := &requestPreview{Method: request.Method, URL: request.URL.String()}
 					if request.Body != nil {
 						var body bytes.Buffer
@@ -340,8 +343,8 @@ func (a *App) runApproval(ctx context.Context, toolID *int64, requesterID int64,
 	if toolID == nil {
 		return approvalOutcome{Error: "接口已删除，未执行"}
 	}
-	var disabled bool
-	if err := a.db.QueryRow(ctx, "SELECT disabled FROM users WHERE id=$1", requesterID).Scan(&disabled); err != nil || disabled {
+	requester := User{ID: requesterID}
+	if err := a.db.QueryRow(ctx, "SELECT username,COALESCE(sso_user_id,''),disabled FROM users WHERE id=$1", requesterID).Scan(&requester.Username, &requester.UserID, &requester.Disabled); err != nil || requester.Disabled {
 		return approvalOutcome{Error: "申请人账户已停用，未执行"}
 	}
 	tool, err := a.getTool(ctx, *toolID, User{ID: requesterID}, true)
@@ -362,10 +365,10 @@ func (a *App) runApproval(ctx context.Context, toolID *int64, requesterID int64,
 	if err != nil {
 		return approvalOutcome{Error: "审批参数无法读取，未执行"}
 	}
-	if _, _, _, err := a.prepare(ctx, tool.Definition, args); err != nil {
+	if _, _, _, err := a.prepare(ctx, tool.Definition, requester, args); err != nil {
 		return approvalOutcome{Error: err.Error() + "，未执行"}
 	}
-	result, err := a.execute(ctx, tool.Definition, args)
+	result, err := a.execute(ctx, tool.Definition, requester, args)
 	if err != nil {
 		return approvalOutcome{Sent: true, Error: "请求已发往上游，结果未知：" + err.Error() + "。请到上游核实，不要直接重新提交"}
 	}

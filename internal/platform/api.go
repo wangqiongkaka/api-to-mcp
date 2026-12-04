@@ -339,7 +339,7 @@ func (a *App) call(w http.ResponseWriter, r *http.Request) {
 	if includeRaw {
 		record.OutputFields = nil
 	}
-	result, err := a.executeWithRaw(r.Context(), record.Definition, args, includeRaw)
+	result, err := a.executeWithRaw(r.Context(), record.Definition, currentUser(r), args, includeRaw)
 	if err != nil {
 		fail(w, 400, err.Error())
 		return

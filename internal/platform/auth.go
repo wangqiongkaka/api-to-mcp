@@ -42,10 +42,14 @@ func (a *App) ssoIdentity(r *http.Request) (string, string, bool) {
 	if a.ssoSecretSalt == "" || !validSSOIdentity(values[0]) || !validSSOIdentity(values[1]) {
 		return "", "", false
 	}
-	// YY SSO 协议要求 SHA-1 大写十六进制，不能替换为其他摘要算法。
-	sum := sha1.Sum([]byte(values[0] + "|" + values[1] + a.ssoSecretSalt))
-	expected := strings.ToUpper(hex.EncodeToString(sum[:]))
+	expected := ssoSignature(values[0], values[1], a.ssoSecretSalt)
 	return values[0], values[1], subtle.ConstantTimeCompare([]byte(expected), []byte(values[2])) == 1
+}
+
+// ssoSignature 计算 sysop_privilege_idcode；YY SSO 协议要求 SHA-1 大写十六进制，不能替换为其他摘要算法。
+func ssoSignature(username, userID, salt string) string {
+	sum := sha1.Sum([]byte(username + "|" + userID + salt))
+	return strings.ToUpper(hex.EncodeToString(sum[:]))
 }
 
 func (a *App) loginURL(r *http.Request) string {
