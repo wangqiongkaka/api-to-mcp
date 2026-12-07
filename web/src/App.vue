@@ -402,6 +402,11 @@ async function afterLogin() {
     api<typeof grafanaDatasourceSpecs.value>("/grafana/datasource-types").then((s) => {
       grafanaDatasourceSpecs.value = s;
     }),
+    user.value?.role === "admin"
+      ? api<User[]>("/users").then((list) => {
+          users.value = list;
+        })
+      : null,
   ]);
 }
 
@@ -1103,6 +1108,35 @@ async function toggleSharing(tool: Tool) {
   }
 }
 
+// 可选的新创建人：未停用的用户，另保留当前创建人以便正确显示已停用的归属。
+function ownerOptions(t: Tool) {
+  return users.value.filter((u) => !u.disabled || u.id === t.ownerId);
+}
+
+async function changeOwner(e: Event, t: Tool) {
+  const select = e.target as HTMLSelectElement;
+  const owner = ownerOptions(t).find((u) => u.id === Number(select.value));
+  if (
+    !owner ||
+    !window.confirm(`确定将 ${t.name} 的创建人变更为 ${owner.username} 吗？变更后原创建人不能再编辑此接口。`)
+  ) {
+    select.value = String(t.ownerId);
+    return;
+  }
+  error.value = "";
+  try {
+    await api(`/tools/${t.id}/owner`, {
+      method: "PATCH",
+      body: JSON.stringify({ ownerId: owner.id }),
+    });
+    await refreshTools();
+    notify(`已将 ${t.name} 的创建人变更为 ${owner.username}`);
+  } catch (err) {
+    select.value = String(t.ownerId);
+    error.value = message(err);
+  }
+}
+
 // 一键复制：用原配置新建一份当前用户的草稿（不发布、不共享），名称追加 _copy 避免重名。
 async function duplicateTool(t: Tool) {
   const taken = new Set(
@@ -1598,7 +1632,14 @@ onUnmounted(() => {
                   <span v-if="t.approval" class="badge warning">需审批</span>
                 </td>
                 <td v-if="user.role === 'admin'">
-                  <span class="owner-name">{{ t.ownerName }}</span>
+                  <select
+                    class="owner-name owner-select"
+                    :value="t.ownerId"
+                    aria-label="变更创建人"
+                    @change="changeOwner($event, t)"
+                  >
+                    <option v-for="u in ownerOptions(t)" :key="u.id" :value="u.id">{{ u.username }}</option>
+                  </select>
                 </td>
                 <td class="muted nowrap">{{ date(t.updatedAt) }}</td>
                 <td class="nowrap">
@@ -1664,7 +1705,15 @@ onUnmounted(() => {
             </div>
             <div class="tool-card-footer">
               <div class="tool-card-meta">
-                <span v-if="user.role === 'admin'" class="owner-name">{{ t.ownerName }}</span>
+                <select
+                  v-if="user.role === 'admin'"
+                  class="owner-name owner-select"
+                  :value="t.ownerId"
+                  aria-label="变更创建人"
+                  @change="changeOwner($event, t)"
+                >
+                  <option v-for="u in ownerOptions(t)" :key="u.id" :value="u.id">{{ u.username }}</option>
+                </select>
                 <span v-if="user.role === 'admin'" aria-hidden="true">·</span>
                 <span>{{ date(t.updatedAt) }}</span>
               </div>

@@ -35,6 +35,7 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/tools/{id}", a.tool)
 	mux.HandleFunc("DELETE /api/tools/{id}", a.tool)
 	mux.HandleFunc("PATCH /api/tools/{id}/visibility", a.visibility)
+	mux.HandleFunc("PATCH /api/tools/{id}/owner", a.owner)
 	mux.HandleFunc("POST /api/tools/{id}/publish", a.publish)
 	mux.HandleFunc("POST /api/tools/{id}/call", a.call)
 	mux.HandleFunc("POST /api/output-preview", outputPreview)
@@ -275,6 +276,47 @@ func (a *App) visibility(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]bool{"public": *input.Public})
+}
+
+func (a *App) owner(w http.ResponseWriter, r *http.Request) {
+	if currentUser(r).Role != "admin" {
+		fail(w, 403, "仅管理员可变更创建人")
+		return
+	}
+	id, err := parseID(r.PathValue("id"))
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	var input struct {
+		OwnerID int64 `json:"ownerId"`
+	}
+	if !decode(w, r, &input) {
+		return
+	}
+	var exists bool
+	if err = a.db.QueryRow(r.Context(), "SELECT EXISTS(SELECT 1 FROM users WHERE id=$1 AND NOT disabled)", input.OwnerID).Scan(&exists); err != nil {
+		fail(w, 500, "创建人变更失败")
+		return
+	}
+	if !exists {
+		fail(w, 400, "目标用户不存在或已停用")
+		return
+	}
+	tag, err := a.db.Exec(r.Context(), "UPDATE tools SET owner_id=$1 WHERE id=$2", input.OwnerID, id)
+	if err != nil {
+		if isDuplicate(err) {
+			fail(w, 409, "该用户已有同名工具，请先重命名其中一项")
+		} else {
+			fail(w, 500, "创建人变更失败")
+		}
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		fail(w, 404, "接口不存在")
+		return
+	}
+	writeJSON(w, 200, map[string]int64{"ownerId": input.OwnerID})
 }
 
 func (a *App) publish(w http.ResponseWriter, r *http.Request) {

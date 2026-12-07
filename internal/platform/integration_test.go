@@ -395,6 +395,19 @@ func TestPlatformIntegration(t *testing.T) {
 		check(admin, "PATCH", "/api/tools/999999999/visibility", share, nil, 404)
 		check(admin, "PATCH", sharedPath+"/visibility", map[string]bool{}, nil, 400)
 		check(admin, "PATCH", sharedPath+"/visibility", share, nil, 200)
+		check(bob, "PATCH", ownPath+"/owner", map[string]int64{"ownerId": aliceUser.ID}, nil, 403)
+		check(admin, "PATCH", "/api/tools/999999999/owner", map[string]int64{"ownerId": aliceUser.ID}, nil, 404)
+		check(admin, "PATCH", ownPath+"/owner", map[string]int64{"ownerId": 999999999}, nil, 400)
+		check(admin, "PATCH", sharedPath+"/owner", map[string]int64{"ownerId": aliceUser.ID}, nil, 409)
+		check(admin, "PATCH", ownPath+"/owner", map[string]int64{"ownerId": chineseUser.ID}, nil, 200)
+		if code := jsonRequest(t, bob, "GET", server.URL+ownPath, nil, nil); code != 404 {
+			t.Fatalf("变更创建人后原创建人仍能访问接口：%d", code)
+		}
+		var moved []ToolRecord
+		if code := jsonRequest(t, chinese, "GET", server.URL+"/api/tools", nil, &moved); code != 200 || len(moved) != 1 || moved[0].ID != own.ID || moved[0].OwnerID != chineseUser.ID {
+			t.Fatalf("新创建人未能接管接口：%d %v", code, moved)
+		}
+		check(admin, "PATCH", ownPath+"/owner", map[string]int64{"ownerId": bobUser.ID}, nil, 200)
 		check(bob, "POST", ownPath+"/publish", publish, nil, 200)
 		check(admin, "PATCH", fmt.Sprintf("/api/tools/%d/visibility", tool.ID), map[string]bool{"public": false}, nil, 200)
 		var ordered []ToolRecord

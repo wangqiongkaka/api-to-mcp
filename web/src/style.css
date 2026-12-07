@@ -1302,6 +1302,16 @@ tbody tr:last-child td {
 .owner-name {
   color: #687a96;
 }
+.owner-select {
+  border: 0;
+  background: none;
+  padding: 0;
+  width: auto;
+  max-width: 140px;
+  min-height: 0;
+  color: #687a96;
+  text-overflow: ellipsis;
+}
 .no-results {
   padding: 48px 20px;
   color: #7c8a9d;
