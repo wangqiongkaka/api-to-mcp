@@ -2,7 +2,7 @@
 import HelpHint from "./HelpHint.vue";
 import GrafanaConnections from "./GrafanaConnections.vue";
 import GrafanaLogProcessors from "./GrafanaLogProcessors.vue";
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import type {
   AccessToken,
   Approval,
@@ -94,6 +94,7 @@ const sharing = ref(false);
 const duplicating = ref(false);
 const calling = ref(false);
 const trialPanel = ref<HTMLElement | null>(null);
+const grafanaQueryActions = ref<HTMLElement | null>(null);
 const result = ref<CallResult | null>(null);
 const callError = ref("");
 const selectedOutputPaths = ref<string[]>([]);
@@ -523,7 +524,12 @@ function addGrafanaQuery() {
   const g = editor.value?.grafana;
   if (!g || g.queries.length >= 20) return;
   const previous = g.queries[g.queries.length - 1];
+  const top = grafanaQueryActions.value?.getBoundingClientRect().top;
   g.queries.push(emptyGrafanaQuery(nextGrafanaRefId(g.queries), previous));
+  // 新卡片插在按钮上方会把按钮顶出视口，按位移补偿滚动，便于连续添加。
+  if (grafanaQueryActions.value && top !== undefined) {
+    nextTick(() => window.scrollBy(0, grafanaQueryActions.value!.getBoundingClientRect().top - top));
+  }
 }
 
 function removeGrafanaQuery(index: number) {
@@ -1973,20 +1979,7 @@ onUnmounted(() => {
                     <div class="parameter-heading">
                       <div class="group-title">
                         <h2>查询语句</h2>
-                        <HelpHint label="查询语句说明" text="支持添加多条查询（A、B、C...），每条可选不同数据源。在语句中使用 {{host_ip}} 等占位符声明变量，下方变量参数会自动同步增删，也可点击右侧按钮立即同步。用 [[ ... ]] 包住可选条件，例如 [[status:={{status}}]]：片段里的参数都没填时整段删除。参数值会按数据源语法自动转义；放在引号外的客户端值只能包含字母、数字和 _ . : + -。" />
-                      </div>
-                      <div class="button-row">
-                        <button
-                          type="button"
-                          class="button small"
-                          @click="syncGrafanaParameters(true)"
-                        >从占位符同步参数</button>
-                        <button
-                          type="button"
-                          class="button small"
-                          :disabled="editor.grafana.queries.length >= 20"
-                          @click="addGrafanaQuery"
-                        >＋ 添加查询</button>
+                        <HelpHint label="查询语句说明" text="支持添加多条查询（A、B、C...），每条可选不同数据源。在语句中使用 {{host_ip}} 等占位符声明变量，下方变量参数会自动同步增删，也可点击下方按钮立即同步。用 [[ ... ]] 包住可选条件，例如 [[status:={{status}}]]：片段里的参数都没填时整段删除。参数值会按数据源语法自动转义；放在引号外的客户端值只能包含字母、数字和 _ . : + -。" />
                       </div>
                     </div>
                     <div class="form-content">
@@ -2224,10 +2217,25 @@ onUnmounted(() => {
                           </div>
                         </details>
                       </div>
-                      <p v-if="grafanaPlaceholderNames.length" class="body-template-tokens">
-                        <span>已识别占位符</span>
-                        <code v-for="name in grafanaPlaceholderNames" :key="name">{{ `\{\{${name}\}\}` }}</code>
-                      </p>
+                      <div class="grafana-query-footer">
+                        <p v-if="grafanaPlaceholderNames.length" class="body-template-tokens">
+                          <span>已识别占位符</span>
+                          <code v-for="name in grafanaPlaceholderNames" :key="name">{{ `\{\{${name}\}\}` }}</code>
+                        </p>
+                        <div ref="grafanaQueryActions" class="button-row">
+                          <button
+                            type="button"
+                            class="button small"
+                            @click="syncGrafanaParameters(true)"
+                          >从占位符同步参数</button>
+                          <button
+                            type="button"
+                            class="button small"
+                            :disabled="editor.grafana.queries.length >= 20"
+                            @click="addGrafanaQuery"
+                          >＋ 添加查询</button>
+                        </div>
+                      </div>
                     </div>
                   </section>
 

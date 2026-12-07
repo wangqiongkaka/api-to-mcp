@@ -530,7 +530,13 @@ test("管理员配置 Grafana 连接并创建多条查询工具与调试发布",
   await page.getByLabel("查询 A LTTB 目标点数").fill("60");
   await page.getByLabel("查询 A 突变阈值比例").fill("0.3");
   await page.getByLabel("查询 A 最多突变点数").fill("3");
-  await page.getByRole("button", { name: /添加查询/ }).click();
+  // 添加查询后按钮保持在视口原位，新卡片出现在按钮上方
+  const addButton = page.getByRole("button", { name: /添加查询/ });
+  await addButton.evaluate((el) => el.scrollIntoView({ block: "center" }));
+  const addButtonTop = (await addButton.boundingBox())!.y;
+  await addButton.click();
+  await expect(page.getByLabel("查询 B 语句")).toBeInViewport();
+  expect(Math.abs((await addButton.boundingBox())!.y - addButtonTop)).toBeLessThan(4);
   await page.getByLabel("查询 2 数据源").selectOption("vmlogs-main");
   await expect(page.getByLabel("查询 B 数据类型")).toHaveValue("logs");
   await page.getByLabel("查询 B 语句").fill('host:"{{host_ip}}" [[AND env:"{{env}}"]] [[AND region:"{{region}}"]]');
