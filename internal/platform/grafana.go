@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS grafana_connections (
  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- 已有部署的认证方式约束不含 none，启动时重建为最新取值。
+ALTER TABLE grafana_connections DROP CONSTRAINT IF EXISTS grafana_connections_auth_type_check;
+ALTER TABLE grafana_connections ADD CONSTRAINT grafana_connections_auth_type_check CHECK(auth_type IN ('none','bearer','basic','cookie'));
 `
 
 type GrafanaConfig struct {
@@ -202,8 +205,9 @@ func validateGrafanaConnection(input grafanaConnectionInput, existing *grafanaCr
 			return "", "", "", grafanaCredentials{}, fmt.Errorf("请填写有效的 Grafana Cookie（不能包含换行）")
 		}
 		creds.Cookie = cookie
+	case "none":
 	default:
-		return "", "", "", grafanaCredentials{}, fmt.Errorf("认证方式仅支持 bearer、basic 或 cookie")
+		return "", "", "", grafanaCredentials{}, fmt.Errorf("认证方式仅支持 none（无认证）、bearer、basic 或 cookie")
 	}
 	return name, baseURL, origin, creds, nil
 }
@@ -225,6 +229,7 @@ func applyGrafanaAuth(req *http.Request, authType string, creds grafanaCredentia
 			return fmt.Errorf("Grafana 连接缺少 Cookie 凭据")
 		}
 		req.Header.Set("Cookie", creds.Cookie)
+	case "none":
 	default:
 		return fmt.Errorf("不支持的 Grafana 认证方式")
 	}

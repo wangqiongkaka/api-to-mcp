@@ -17,6 +17,7 @@ const authLabels: Record<GrafanaConnection["authType"], string> = {
   bearer: "Bearer Token",
   basic: "Basic Auth",
   cookie: "Cookie",
+  none: "无认证",
 };
 
 const editingId = ref<number | null>(null);
@@ -178,6 +179,7 @@ function date(value: string) {
             <option value="bearer">Service Account Token / API Key (Bearer)</option>
             <option value="basic">Basic Auth（用户名 + 密码）</option>
             <option value="cookie">Cookie</option>
+            <option value="none">无认证（匿名访问）</option>
           </select>
         </label>
       </div>
@@ -229,7 +231,7 @@ function date(value: string) {
         </label>
       </div>
 
-      <label v-else>
+      <label v-else-if="authType === 'cookie'">
         Cookie 请求头
         <input
           v-model="cookie"

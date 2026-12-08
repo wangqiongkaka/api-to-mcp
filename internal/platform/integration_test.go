@@ -939,10 +939,14 @@ func TestGrafanaIntegration(t *testing.T) {
 	u.RawQuery = query.Encode()
 
 	// 模拟 Grafana 服务：校验 Bearer / Basic / Cookie 三种认证方式，响应 /api/datasources 与 /api/ds/query
+	// 完全不带凭据的请求视为匿名访问，用于验证无认证连接。
 	grafana := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		authOK := r.Header.Get("Authorization") == "Bearer glsa_test_token" ||
 			r.Header.Get("Cookie") == "grafana_session=cookie_ok"
 		if user, pass, ok := r.BasicAuth(); ok && user == "ops" && pass == "ops-secret-123" {
+			authOK = true
+		}
+		if r.Header.Get("Authorization") == "" && r.Header.Get("Cookie") == "" {
 			authOK = true
 		}
 		if !authOK {
@@ -1126,6 +1130,26 @@ func TestGrafanaIntegration(t *testing.T) {
 	var dsList []GrafanaDatasource
 	if code := jsonRequest(t, member, "GET", fmt.Sprintf("%s/api/grafana/connections/%d/datasources", server.URL, bearerConn.ID), nil, &dsList); code != 200 || len(dsList) != 2 {
 		t.Fatalf("成员拉取数据源失败：%d %+v", code, dsList)
+	}
+
+	// 无认证连接不需要凭据，测试连接成功；未知的认证方式被拒绝
+	if code := jsonRequest(t, admin, "POST", server.URL+"/api/grafana/connections", map[string]any{
+		"name": "Fake Auth Grafana", "baseUrl": grafana.URL, "authType": "anonymous",
+	}, nil); code != 400 {
+		t.Fatalf("未知认证方式应返回 400，实际 %d", code)
+	}
+	var noneConn GrafanaConnection
+	if code := jsonRequest(t, admin, "POST", server.URL+"/api/grafana/connections", map[string]any{
+		"name": "Anonymous Grafana", "baseUrl": grafana.URL, "authType": "none",
+	}, &noneConn); code != 201 {
+		t.Fatalf("创建无认证连接失败：%d", code)
+	}
+	var noneTest struct {
+		OK              bool `json:"ok"`
+		DatasourceCount int  `json:"datasourceCount"`
+	}
+	if code := jsonRequest(t, admin, "POST", fmt.Sprintf("%s/api/grafana/connections/%d/test", server.URL, noneConn.ID), map[string]any{}, &noneTest); code != 200 || !noneTest.OK || noneTest.DatasourceCount != 2 {
+		t.Fatalf("无认证连接测试失败：%d %+v", code, noneTest)
 	}
 
 	// 成员创建多条查询 Grafana 工具并调试、发布

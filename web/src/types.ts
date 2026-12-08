@@ -91,7 +91,7 @@ export interface GrafanaConnection {
   id: number;
   name: string;
   baseUrl: string;
-  authType: "bearer" | "basic" | "cookie";
+  authType: "bearer" | "basic" | "cookie" | "none";
   username?: string;
   createdAt: string;
   updatedAt: string;
