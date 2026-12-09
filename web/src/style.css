@@ -1776,6 +1776,32 @@ tbody tr:last-child td {
   max-width: 1000px;
   margin-bottom: 24px;
 }
+.connection-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr);
+  gap: 0 24px;
+  align-items: start;
+}
+.connection-layout .connection-panel,
+.connection-layout .token-panel {
+  max-width: none;
+}
+.connection-layout .token-panel td:nth-last-child(-n + 2) {
+  white-space: nowrap;
+}
+.client-config {
+  margin: 0 24px 24px;
+  padding: 14px 16px;
+  background: #f6f8fc;
+  border: 1px solid #e1e8f3;
+  border-radius: 8px;
+  color: #385987;
+}
+@media (max-width: 1300px) {
+  .connection-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 .endpoint-row {
   display: flex;
   align-items: center;
@@ -1953,6 +1979,17 @@ tbody tr:last-child td {
   }
 }
 @media (max-width: 680px) {
+  .connection-layout .token-panel :is(th, td) {
+    padding-inline: 8px;
+  }
+  .connection-layout .token-panel td:not(:last-child) {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .connection-layout .token-panel td:last-child .text-button {
+    display: block;
+    min-height: 32px;
+  }
   .workspace {
     display: block;
   }

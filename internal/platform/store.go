@@ -101,6 +101,7 @@ CREATE TABLE IF NOT EXISTS access_tokens (
  name TEXT NOT NULL, token_hash BYTEA UNIQUE NOT NULL, prefix TEXT NOT NULL,
  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE access_tokens ADD COLUMN IF NOT EXISTS token_enc BYTEA;
 CREATE INDEX IF NOT EXISTS tools_owner_idx ON tools(owner_id);
 CREATE INDEX IF NOT EXISTS access_tokens_user_idx ON access_tokens(user_id);
 `

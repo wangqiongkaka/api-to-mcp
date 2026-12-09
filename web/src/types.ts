@@ -167,6 +167,7 @@ export interface AccessToken {
   prefix: string;
   createdAt: string;
   owner: string;
+  copyable: boolean;
 }
 
 export interface CallResult {

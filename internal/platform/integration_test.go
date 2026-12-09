@@ -235,6 +235,25 @@ func TestPlatformIntegration(t *testing.T) {
 	if code := jsonRequest(t, alice, "POST", server.URL+"/api/tokens", map[string]string{"name": "test-client"}, &token); code != 201 {
 		t.Fatal(code)
 	}
+	// 完整令牌只允许所属者取回，管理员也不能复制他人令牌；没有加密值的旧令牌提示重新创建
+	revealPath := fmt.Sprintf("%s/api/tokens/%d/reveal", server.URL, token.ID)
+	var revealed map[string]string
+	if code := jsonRequest(t, alice, "POST", revealPath, map[string]any{}, &revealed); code != 200 || revealed["token"] != token.Token {
+		t.Fatalf("所属者取回完整令牌失败：%d", code)
+	}
+	if code := jsonRequest(t, bob, "POST", revealPath, map[string]any{}, nil); code != 404 {
+		t.Fatalf("成员取回他人令牌未被拦截：%d", code)
+	}
+	if code := jsonRequest(t, admin, "POST", revealPath, map[string]any{}, nil); code != 404 {
+		t.Fatalf("管理员取回他人令牌未被拦截：%d", code)
+	}
+	var oldTokenID int64
+	if err := a.db.QueryRow(ctx, "INSERT INTO access_tokens(user_id,name,token_hash,prefix) VALUES($1,'legacy-token',$2,'mcp_legacy_') RETURNING id", aliceUser.ID, hashToken("mcp_legacy-token")).Scan(&oldTokenID); err != nil {
+		t.Fatal(err)
+	}
+	if code := jsonRequest(t, alice, "POST", fmt.Sprintf("%s/api/tokens/%d/reveal", server.URL, oldTokenID), map[string]any{}, nil); code != 409 {
+		t.Fatalf("旧令牌应提示无法复制，实际 %d", code)
+	}
 	connect := func(token string) *mcp.ClientSession {
 		t.Helper()
 		c := mcp.NewClient(&mcp.Implementation{Name: "integration-client", Version: "1.0.0"}, nil)

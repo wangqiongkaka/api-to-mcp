@@ -278,6 +278,15 @@ const previewText = computed(() =>
     : exported.value,
 );
 const endpoint = `${window.location.origin}/mcp`;
+const clientConfig = JSON.stringify(
+  {
+    mcpServers: {
+      "api-to-mcp": { type: "http", url: endpoint, headers: { Authorization: "Bearer <你的访问令牌>" } },
+    },
+  },
+  null,
+  2,
+);
 
 function notify(message: string) {
   toast.value = message;
@@ -1272,6 +1281,20 @@ async function createToken() {
     error.value = message(e);
   } finally {
     tokenBusy.value = false;
+  }
+}
+
+// 完整令牌加密保存在服务端，只有令牌所属者能取回；创建于支持复制之前的旧令牌没有加密值。
+async function copyToken(t: AccessToken) {
+  if (!t.copyable) {
+    notify("该令牌创建于支持复制之前，无法复制，请撤销后重新创建");
+    return;
+  }
+  try {
+    const result = await api<{ token: string }>(`/tokens/${t.id}/reveal`, { method: "POST" });
+    await copy(result.token);
+  } catch (e) {
+    error.value = message(e);
   }
 }
 
@@ -2854,6 +2877,8 @@ onUnmounted(() => {
             <p>用个人令牌连接 MCP，调用已发布的自有工具和公共工具。</p>
           </div>
         </header>
+        <div class="connection-layout">
+        <div>
         <section class="panel connection-panel">
           <div class="panel-heading">
             <div>
@@ -2873,12 +2898,27 @@ onUnmounted(() => {
             ><code>Authorization: Bearer &lt;你的访问令牌&gt;</code>
           </div>
         </section>
+        <section class="panel connection-panel" aria-labelledby="client-config-heading">
+          <div class="panel-heading">
+            <div>
+              <h2 id="client-config-heading">客户端配置示例</h2>
+              <p>
+                适用于使用 mcpServers JSON 配置的 MCP 客户端（例如 Claude Code）。将
+                &lt;你的访问令牌&gt; 替换为“我的访问令牌”中创建的令牌。
+              </p>
+            </div>
+            <button class="button small" @click="copy(clientConfig)">复制配置</button>
+          </div>
+          <pre class="client-config"><code>{{ clientConfig }}</code></pre>
+        </section>
+        </div>
+        <div>
         <section class="panel token-panel" aria-labelledby="my-tokens-heading">
           <div class="panel-heading">
             <div>
               <h2 id="my-tokens-heading">我的访问令牌</h2>
               <p>
-                完整令牌只展示一次，仅归属当前账号，不会影响其他用户的令牌。不要把它写进接口参数或分享给他人。
+                完整令牌仅归属当前账号，之后可在下方列表随时复制，不会影响其他用户的令牌。不要把它写进接口参数或分享给他人。
               </p>
             </div>
           </div>
@@ -2894,7 +2934,7 @@ onUnmounted(() => {
             </button>
           </form>
           <div v-if="createdToken" class="token-reveal">
-            <strong>请立即复制并保存，这是唯一一次展示。</strong>
+            <strong>请立即复制并保存，之后也可在下方列表中复制。</strong>
             <div>
               <code>{{ createdToken }}</code
               ><button class="button small" @click="copy(createdToken)">
@@ -2922,6 +2962,7 @@ onUnmounted(() => {
                   </td>
                   <td>{{ date(t.createdAt) }}</td>
                   <td>
+                    <button class="text-button" @click="copyToken(t)">复制</button>
                     <button
                       class="text-button danger-text"
                       @click="revokeToken(t)"
@@ -2990,6 +3031,8 @@ onUnmounted(() => {
             </table>
           </div>
         </section>
+        </div>
+        </div>
       </template>
       <template v-else-if="view === 'grafana'">
         <GrafanaConnections

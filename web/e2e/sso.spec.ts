@@ -121,6 +121,7 @@ test("令牌页拆分个人令牌与管理员其他用户令牌视图", async ({
   await expect(myPanel.getByRole("cell", { name: memberTokenName })).toHaveCount(0);
   const memberRow = otherPanel.locator("tbody tr", { hasText: memberTokenName });
   await expect(memberRow).toContainText(member);
+  await expect(memberRow.getByRole("button", { name: "复制", exact: true })).toHaveCount(0);
   await expect(otherPanel.getByRole("cell", { name: adminTokenName })).toHaveCount(0);
 
   page.once("dialog", (dialog) => {

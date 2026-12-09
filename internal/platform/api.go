@@ -54,6 +54,7 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tokens", a.tokens)
 	mux.HandleFunc("POST /api/tokens", a.tokens)
 	mux.HandleFunc("DELETE /api/tokens/{id}", a.tokens)
+	mux.HandleFunc("POST /api/tokens/{id}/reveal", a.revealToken)
 	mux.HandleFunc("GET /api/users", a.users)
 	mux.HandleFunc("PATCH /api/users/{id}", a.users)
 	mux.HandleFunc("DELETE /api/users/{id}", a.users)
@@ -443,7 +444,7 @@ func (a *App) export(w http.ResponseWriter, r *http.Request) {
 func (a *App) tokens(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	if r.Method == "GET" {
-		rows, err := a.db.Query(r.Context(), `SELECT t.id,t.name,t.prefix,t.created_at,u.username FROM access_tokens t JOIN users u ON u.id=t.user_id
+		rows, err := a.db.Query(r.Context(), `SELECT t.id,t.name,t.prefix,t.created_at,u.username,t.token_enc IS NOT NULL FROM access_tokens t JOIN users u ON u.id=t.user_id
  WHERE t.user_id=$1 OR $2 ORDER BY t.id DESC`, u.ID, u.Role == "admin")
 		if err != nil {
 			fail(w, 500, "读取令牌失败")
@@ -456,11 +457,12 @@ func (a *App) tokens(w http.ResponseWriter, r *http.Request) {
 			Prefix    string    `json:"prefix"`
 			CreatedAt time.Time `json:"createdAt"`
 			Owner     string    `json:"owner"`
+			Copyable  bool      `json:"copyable"`
 		}
 		items := []token{}
 		for rows.Next() {
 			var item token
-			if err = rows.Scan(&item.ID, &item.Name, &item.Prefix, &item.CreatedAt, &item.Owner); err != nil {
+			if err = rows.Scan(&item.ID, &item.Name, &item.Prefix, &item.CreatedAt, &item.Owner, &item.Copyable); err != nil {
 				fail(w, 500, "读取令牌失败")
 				return
 			}
@@ -502,12 +504,46 @@ func (a *App) tokens(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := "mcp_" + randomToken()
+	sealed, err := a.seal([]byte(token))
+	if err != nil {
+		fail(w, 500, "创建令牌失败")
+		return
+	}
 	var id int64
-	if err := a.db.QueryRow(r.Context(), "INSERT INTO access_tokens(user_id,name,token_hash,prefix) VALUES($1,$2,$3,$4) RETURNING id", u.ID, input.Name, hashToken(token), token[:12]).Scan(&id); err != nil {
+	if err := a.db.QueryRow(r.Context(), "INSERT INTO access_tokens(user_id,name,token_hash,prefix,token_enc) VALUES($1,$2,$3,$4,$5) RETURNING id", u.ID, input.Name, hashToken(token), token[:12], sealed).Scan(&id); err != nil {
 		fail(w, 500, "创建令牌失败")
 		return
 	}
 	writeJSON(w, 201, map[string]any{"id": id, "token": token})
+}
+
+// 完整令牌只允许所属者取回复制，管理员也不能复制他人令牌。
+func (a *App) revealToken(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r.PathValue("id"))
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	var sealed []byte
+	err = a.db.QueryRow(r.Context(), "SELECT token_enc FROM access_tokens WHERE id=$1 AND user_id=$2", id, currentUser(r).ID).Scan(&sealed)
+	if err != nil {
+		if isNotFound(err) {
+			fail(w, 404, "令牌不存在")
+		} else {
+			fail(w, 500, "读取令牌失败")
+		}
+		return
+	}
+	if sealed == nil {
+		fail(w, 409, "该令牌创建于支持复制之前，无法复制，请撤销后重新创建")
+		return
+	}
+	plain, err := a.unseal(sealed)
+	if err != nil {
+		fail(w, 500, "读取令牌失败")
+		return
+	}
+	writeJSON(w, 200, map[string]string{"token": string(plain)})
 }
 
 func (a *App) users(w http.ResponseWriter, r *http.Request) {
