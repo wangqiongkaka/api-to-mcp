@@ -98,7 +98,7 @@ func (a *App) tools(w http.ResponseWriter, r *http.Request) {
 			if t.manageableBy(u) {
 				continue
 			}
-			visible := Definition{Kind: t.Kind, Name: t.mcpName(u.ID), Description: t.Description, Method: t.effectiveMethod(), WholeBody: t.WholeBody, Parameters: []Parameter{}, Approval: t.Approval}
+			visible := Definition{Kind: t.Kind, Name: t.Name, Description: t.Description, Method: t.effectiveMethod(), WholeBody: t.WholeBody, Parameters: []Parameter{}, Approval: t.Approval}
 			if t.isGrafana() && t.Grafana != nil {
 				seenTypes := map[string]bool{}
 				var summaryQueries []GrafanaQuery

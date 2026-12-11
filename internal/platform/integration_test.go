@@ -472,7 +472,10 @@ func TestPlatformIntegration(t *testing.T) {
 				if item.ID == own.ID {
 					continue
 				}
-				if item.ID != shared.ID || item.Name != publicName || !item.Public || !item.Published || item.URL != "" || item.BodyTemplate != "" || len(item.OutputFields) != 0 || len(item.Parameters) != 1 || item.Parameters[0].Name != "podIp" || item.Parameters[0].Fixed || item.Parameters[0].Value != "" {
+				if item.Name != mapped.Name {
+					t.Fatalf("工作台应展示公共接口原名：得到 %q，预期 %q", item.Name, mapped.Name)
+				}
+				if item.ID != shared.ID || !item.Public || !item.Published || item.URL != "" || item.BodyTemplate != "" || len(item.OutputFields) != 0 || len(item.Parameters) != 1 || item.Parameters[0].Name != "podIp" || item.Parameters[0].Fixed || item.Parameters[0].Value != "" {
 					t.Fatalf("公共接口信息未正确裁剪：%+v", item)
 				}
 			}
