@@ -2,7 +2,7 @@
 import HelpHint from "./HelpHint.vue";
 import GrafanaConnections from "./GrafanaConnections.vue";
 import GrafanaLogProcessors from "./GrafanaLogProcessors.vue";
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import type {
   AccessToken,
   Approval,
@@ -807,7 +807,11 @@ async function decideApproval(item: Approval, approve: boolean) {
   }
 }
 
+// 输入中保留分隔符和空格；预览与保存继续使用解析后的枚举。
+const parameterEnumDrafts = reactive(new WeakMap<Parameter, string>());
+
 function setParameterEnum(p: Parameter, raw: string) {
+  parameterEnumDrafts.set(p, raw);
   const values = raw.split(/[,，\n]/).map((v) => v.trim()).filter(Boolean);
   p.enum = values.length ? [...new Set(values)] : undefined;
 }
@@ -2314,11 +2318,12 @@ onUnmounted(() => {
                                 </option>
                               </select><input
                                 v-if="enumApplies(p)"
-                                :value="(p.enum ?? []).join(', ')"
+                                :value="parameterEnumDrafts.get(p) ?? (p.enum ?? []).join(', ')"
                                 class="parameter-secondary-input"
                                 :aria-label="`参数 ${index + 1} 可选值`"
                                 placeholder="可选值（逗号分隔，选填）"
                                 @input="setParameterEnum(p, ($event.target as HTMLInputElement).value)"
+                                @blur="parameterEnumDrafts.delete(p)"
                               />
                             </td>
                             <td>
@@ -2478,11 +2483,12 @@ onUnmounted(() => {
                                 </option>
                               </select><input
                                 v-if="enumApplies(p)"
-                                :value="(p.enum ?? []).join(', ')"
+                                :value="parameterEnumDrafts.get(p) ?? (p.enum ?? []).join(', ')"
                                 class="parameter-secondary-input"
                                 :aria-label="`参数 ${index + 1} 可选值`"
                                 placeholder="可选值（逗号分隔，选填）"
                                 @input="setParameterEnum(p, ($event.target as HTMLInputElement).value)"
+                                @blur="parameterEnumDrafts.delete(p)"
                               />
                             </td>
                             <td>

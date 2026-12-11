@@ -546,12 +546,18 @@ test("管理员配置 Grafana 连接并创建多条查询工具与调试发布",
 
   await page.getByLabel("参数 2 映射方式").selectOption("true");
   await page.getByLabel("参数 2 固定值").fill("prod");
-  await page.getByLabel("参数 1 可选值").fill("10.20.30.40, 10.0.0.1");
+  const enumInput = page.getByLabel("参数 1 可选值");
+  await enumInput.pressSequentially("10.20.30.40,");
+  await expect(enumInput).toHaveValue("10.20.30.40,");
+  await enumInput.pressSequentially(" 10.0.0.1");
+  await enumInput.pressSequentially("，10.0.0.1");
+  await expect(enumInput).toHaveValue("10.20.30.40, 10.0.0.1，10.0.0.1");
   // 移除查询 B 中 region 占位符后自动删除多余参数，并保留其余参数已有配置
   await page.getByLabel("查询 B 语句").fill('host:"{{host_ip}}" [[AND env:"{{env}}"]]');
   await expect(page.getByLabel("参数 3 名称")).toHaveCount(0);
-  await expect(page.getByLabel("参数 1 可选值")).toHaveValue("10.20.30.40, 10.0.0.1");
+  await expect(enumInput).toHaveValue("10.20.30.40, 10.0.0.1");
   await expect(page.getByLabel("参数 2 固定值")).toHaveValue("prod");
+  await enumInput.locator("xpath=ancestor::tr[1]").screenshot({ path: testInfo.outputPath("grafana-enum-values.png") });
 
   // 新增临时查询 C 自动添加参数，删除查询 C 后自动移除对应参数
   await page.getByRole("button", { name: /添加查询/ }).click();
@@ -594,6 +600,7 @@ test("管理员配置 Grafana 连接并创建多条查询工具与调试发布",
 
   await page.getByRole("button", { name: "保存草稿" }).click();
   await expect(page.getByRole("button", { name: "发送请求" })).toBeEnabled();
+  await expect(enumInput).toHaveValue("10.20.30.40, 10.0.0.1");
   await page.getByLabel("调试值 host_ip").selectOption("10.20.30.40");
   await page.getByRole("button", { name: "发送请求" }).click();
   await expect(page.getByText("HTTP 200", { exact: true })).toBeVisible();
